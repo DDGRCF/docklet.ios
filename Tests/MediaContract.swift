@@ -18,6 +18,11 @@ import Foundation
             saved.append(body.bytes("data")!)
             chunks += 1
             digest = body.string("sha256_plain")
+            if body.string("group_id") == "group-test-1" {
+                precondition(body["session_id"] == nil)
+                return ["upload_id": body.string("upload_id"), "next_offset": String(saved.count),
+                        "committed": body.flag("eof"), "media_id": "agf-synthetic", "sha256_plain": digest]
+            }
             return ["upload_id": body.string("upload_id"), "next_offset": String(saved.count),
                     "committed": body.flag("eof"), "rel_path": ".docklet/attachments/test.png",
                     "sha256_plain": digest]
@@ -25,7 +30,7 @@ import Foundation
             reads += 1
             let offset = body.number("offset")
             let end = min(saved.count, offset + body.number("limit"))
-            return ["media_id": "m", "mime_type": "image/png", "total_size": String(saved.count),
+            return ["media_id": body.string("media_id"), "mime_type": "image/png", "total_size": String(saved.count),
                     "data": saved[offset..<end].base64EncodedString(), "next_offset": String(end),
                     "eof": end == saved.count, "sha256_plain": digest]
         case "input": sent = body.string("text"); return [:]
@@ -41,6 +46,13 @@ import Foundation
         await chat.load(channel)
         chat.draft = "看这张图"
         let data = Data(repeating: 42, count: 1024 * 1024 + 1)
+        let group = MediaChannel()
+        group.reject = false
+        let (key, hash) = try await MediaCache.upload(data, name: "test.png", to: .group("group-test-1"),
+                                                      channel: group, check: {}, progress: { _, _ in })
+        precondition(key == "agf-synthetic" && group.chunks == 2 && chat.draft == "看这张图")
+        let shared = try await MediaCache().read(key, expected: hash, limit: PreviewFile.uploadLimit, channel: group)
+        precondition(shared.data == data && group.reads == 2)
         chat.progress = FileTransfer(name: "test.png", uploading: true)
         do {
             try await chat.transfer(data, name: "test.png")

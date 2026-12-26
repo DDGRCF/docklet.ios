@@ -3,74 +3,97 @@ import Observation
 import CryptoKit
 import UniformTypeIdentifiers
 
-extension RemoteChat {
-    func transfer(_ bytes: Data, name: String) async throws {
-        guard canWrite, !bytes.isEmpty, bytes.count <= PreviewFile.uploadLimit else { throw LinkError.limit }
-        try checkTransfer()
-        progress?.total = bytes.count
+enum MediaDestination {
+    case session(String)
+    case group(String)
+}
+
+extension MediaCache {
+    static func downloadName(_ name: String, mime: String) throws -> String {
+        var filename = (name as NSString).lastPathComponent
+        guard !["", ".", "..", "/"].contains(filename), !filename.contains("\0") else { throw LinkError.invalid }
+        if (filename as NSString).pathExtension.isEmpty,
+           let suffix = UTType(mimeType: mime)?.preferredFilenameExtension {
+            filename += "." + suffix
+        }
+        return filename
+    }
+
+    static func upload(_ bytes: Data, name: String, to destination: MediaDestination, channel: any ChatChannel,
+                       check: () throws -> Void, progress: (Int, Bool) -> Void) async throws -> (String, Data) {
+        guard !bytes.isEmpty, bytes.count <= PreviewFile.uploadLimit else { throw LinkError.limit }
+        try check()
+        let target: (String, String)
+        switch destination {
+        case .session(let id): target = ("session_id", id)
+        case .group(let id): target = ("group_id", id)
+        }
+        guard !target.1.isEmpty else { throw LinkError.invalid }
         let type = UTType(filenameExtension: (name as NSString).pathExtension) ?? .data
         let kind = type.conforms(to: .image) ? 1 : type.conforms(to: .movie) ? 2 : type.conforms(to: .audio) ? 3 : 0
         let uploadID = UUID().uuidString
         let digest = Data(SHA256.hash(data: bytes))
-        let channel = link
         var offset = 0
         while offset < bytes.count {
-            guard canWrite, link === channel else { throw LinkError.offline }
-            try checkTransfer()
+            try Task.checkCancellation()
+            try check()
             let end = min(offset + 1024 * 1024, bytes.count)
             let last = end == bytes.count
-            var body: Fields = ["session_id": entry.sessionID, "upload_id": uploadID, "filename": name,
+            var body: Fields = [target.0: target.1, "upload_id": uploadID, "filename": name,
                 "mime_type": type.preferredMIMEType ?? "application/octet-stream", "kind": kind,
                 "total_size": String(bytes.count), "data": bytes[offset..<end].base64EncodedString(),
                 "offset": String(offset), "eof": last]
             if last { body["sha256_plain"] = digest.base64EncodedString() }
-            progress?.committing = last
+            progress(offset, last)
             let reply = try await channel.call("upload_media", body, "upload_media_resp")
-            try checkTransfer()
-            progress?.completed = end
+            try check()
+            progress(end, last)
             guard reply.string("upload_id") == uploadID, reply.number("next_offset") == end,
                   reply.flag("committed") == last else { throw LinkError.invalid }
             offset = end
             if last {
+                guard reply.bytes("sha256_plain") == digest else { throw LinkError.invalid }
                 let relative = reply.string("rel_path")
-                guard reply.bytes("sha256_plain") == digest, relative.hasPrefix(".docklet/attachments/"),
+                if case .group = destination {
+                    let key = reply.string("media_id")
+                    guard relative.isEmpty, key.hasPrefix("agf-") else { throw LinkError.invalid }
+                    return (key, digest)
+                }
+                guard relative.hasPrefix(".docklet/attachments/"),
                       !relative.split(separator: "/").contains(".."),
                       !relative.contains(where: { $0.isNewline }) else { throw LinkError.invalid }
-                recordTransfer(relative, hash: digest)
-                draft += (draft.isEmpty ? "" : "\n") + "@" + relative + " "
+                return (relative, digest)
             }
         }
+        throw LinkError.invalid
     }
 
-    /// Visible messages may read small attachments independently of composer actions.
-    func readMedia(_ id: String, expected: Data, limit: Int, manual: Bool = false, reload: Bool = false) async throws -> MediaPayload {
+    func read(_ id: String, expected: Data, limit: Int, channel: any ChatChannel, reload: Bool = false,
+              check: () throws -> Void = {}, progress: (Int, Int) -> Void = { _, _ in }) async throws -> MediaPayload {
         guard !id.isEmpty, limit > 0 else { throw LinkError.invalid }
-        let channel = link
-        while readingMedia.contains(id) || readingMedia.count >= 3 {
-            if manual { try checkTransfer() }
+        while reading.contains(id) || reading.count >= 3 {
+            try check()
             try await Task.sleep(for: .milliseconds(60))
         }
         try Task.checkCancellation()
-        guard connected && link === channel else { throw LinkError.offline }
-        if !reload, let cached = mediaCache.object(forKey: id as NSString), cached.data.count <= limit,
+        try check()
+        if !reload, let cached = payloads.object(forKey: id as NSString), cached.data.count <= limit,
            expected.isEmpty || cached.hash == expected { return cached }
-        readingMedia.insert(id)
-        defer { readingMedia.remove(id) }
+        reading.insert(id)
+        defer { reading.remove(id) }
         var bytes = Data()
         var hash = expected
         var total = 0
         var mime = ""
         while true {
             try Task.checkCancellation()
-            if manual { try checkTransfer() }
-            guard connected && link === channel else { throw LinkError.offline }
+            try check()
             let length = min(1024 * 1024, limit - bytes.count)
             guard length > 0 else { throw LinkError.invalid }
             let reply = try await channel.call("get_media",
                 ["media_id": id, "offset": String(bytes.count), "limit": length], "media")
             try Task.checkCancellation()
-            guard connected && link === channel else { throw LinkError.offline }
-            if manual { try checkTransfer() }
+            try check()
             if bytes.isEmpty {
                 mime = reply.string("mime_type")
                 total = reply.number("total_size")
@@ -82,26 +105,44 @@ extension RemoteChat {
                   bytes.count + chunk.count <= total,
                   reply.number("next_offset") == bytes.count + chunk.count else { throw LinkError.invalid }
             bytes.append(chunk)
-            if manual {
-                progress?.total = total
-                progress?.completed = bytes.count
-            }
+            progress(bytes.count, total)
             if reply.flag("eof") { break }
         }
         guard bytes.count == total, Data(SHA256.hash(data: bytes)) == hash else { throw LinkError.invalid }
         let original = MediaPayload(bytes, hash: hash, mime: mime)
-        if bytes.count <= 6 * 1024 * 1024 { mediaCache.setObject(original, forKey: id as NSString, cost: bytes.count) }
+        if bytes.count <= 6 * 1024 * 1024 { payloads.setObject(original, forKey: id as NSString, cost: bytes.count) }
         return original
     }
 
-    static func downloadName(_ name: String, mime: String) throws -> String {
-        var filename = (name as NSString).lastPathComponent
-        guard !["", ".", "..", "/"].contains(filename), !filename.contains("\0") else { throw LinkError.invalid }
-        if (filename as NSString).pathExtension.isEmpty,
-           let suffix = UTType(mimeType: mime)?.preferredFilenameExtension {
-            filename += "." + suffix
+}
+
+extension RemoteChat {
+    func transfer(_ bytes: Data, name: String) async throws {
+        guard canWrite else { throw LinkError.limit }
+        let channel = link
+        progress?.total = bytes.count
+        let (relative, digest) = try await MediaCache.upload(bytes, name: name, to: .session(entry.sessionID), channel: channel) {
+            guard canWrite, link === channel else { throw LinkError.offline }
+            try checkTransfer()
+        } progress: { completed, committing in
+            progress?.committing = committing
+            progress?.completed = completed
         }
-        return filename
+        recordTransfer(relative, hash: digest)
+        draft += (draft.isEmpty ? "" : "\n") + "@" + relative + " "
+    }
+
+    func readMedia(_ id: String, expected: Data, limit: Int, manual: Bool = false, reload: Bool = false) async throws -> MediaPayload {
+        let channel = link
+        return try await mediaCache.read(id, expected: expected, limit: limit, channel: channel, reload: reload) {
+            guard connected && link === channel else { throw LinkError.offline }
+            if manual { try checkTransfer() }
+        } progress: { completed, total in
+            if manual {
+                progress?.total = total
+                progress?.completed = completed
+            }
+        }
     }
 
     func download(_ id: String, name: String, expected: Data, reload: Bool = false) {
@@ -113,7 +154,7 @@ extension RemoteChat {
             let hash = original.hash
             let mime = original.mime
             let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-            let filename = try Self.downloadName(name, mime: mime)
+            let filename = try MediaCache.downloadName(name, mime: mime)
             let file = folder.appendingPathComponent(filename)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             do {
@@ -170,7 +211,7 @@ final class DownloadBatch {
                 guard item.size <= limit else { throw LinkError.limit }
                 let payload = try await chat.readMedia(item.id, expected: item.hash, limit: limit)
                 try Task.checkCancellation()
-                let name = try RemoteChat.downloadName(item.name, mime: payload.mime)
+                let name = try MediaCache.downloadName(item.name, mime: payload.mime)
                 let saved = try await Self.write(payload.data, name: name, folder: folder)
                 let record = DownloadItem(id: item.id, name: saved, hash: payload.hash,
                                           size: payload.data.count, downloadedAt: Date())

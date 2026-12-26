@@ -1,11 +1,15 @@
 import SwiftUI
+import QuickLook
 
 struct GroupComposer: View {
     let room: AgentRoom
     let avatars: AgentIdentities
-    let effects: GroupEffects
     let busy: Bool
-    let submit: @MainActor (Fields) async -> Bool
+    let attachmentsSupported: Bool
+    var mentionTarget: (seq: Int, tool: String)? = nil
+    let submit: @MainActor (Fields, [PreviewFile]) async -> Bool
+    @State private var files: [PreviewFile] = []
+    @State private var preview: URL?
     @State private var text = ""
     @State private var selected: Set<String> = []
     @State private var discuss = true
@@ -19,10 +23,9 @@ struct GroupComposer: View {
         guard let targets else { return }
         let command: Fields = ["action": "send", "group_id": room.id, "revision": String(room.revision),
                                "request_id": requestID, "text": trimmed, "mentions": targets, "brief": !discuss]
-        let recipients = targets.isEmpty ? room.members : targets
         Task {
-            if await submit(command) {
-                for member in recipients { effects.controller(member).onSend() }
+            if await submit(command, files) {
+                files = []
                 text = ""
                 selected = []
                 picking = false
@@ -35,23 +38,39 @@ struct GroupComposer: View {
     @FocusState private var focused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var expanded: Bool { focused || !text.isEmpty || picking || !selected.isEmpty }
+    private var expanded: Bool { !files.isEmpty || focused || !text.isEmpty || picking || !selected.isEmpty }
     private var running: Bool { !room.run.isEmpty }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if room.stage != "idle" {
+            if room.stage != "idle" && !running {
                 HStack(spacing: 8) {
-                    if running { ProgressView().controlSize(.mini) }
-                    let names = room.typing.map { room.identity(avatars, $0).name }.joined(separator: "、")
-                    Text(names.isEmpty ? groupStageName(room.stage) : String(format: NSLocalizedString("%@ 正在输入…", comment: ""), names))
+                    Text(groupStageName(room.stage))
                         .font(.footnote).foregroundStyle(.secondary).lineLimit(1)
                 }.padding(.leading, 8)
             }
             VStack(alignment: .leading, spacing: 0) {
+                if !files.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack {
+                            ForEach(files) { file in
+                                HStack(spacing: 0) {
+                                    Button { preview = file.url } label: {
+                                        AttachmentLabel(name: file.name, size: file.size, thumbnail: nil)
+                                            .frame(maxWidth: 168)
+                                    }.buttonStyle(.plain)
+                                    Button("移除", systemImage: "xmark.circle.fill") {
+                                        files.removeAll { $0.id == file.id }
+                                    }.labelStyle(.iconOnly).frame(width: 44, height: 44)
+                                }.padding(.leading, 6).background(.primary.opacity(0.05), in: .rect(cornerRadius: 12))
+                            }
+                        }
+                    }.quickLookPreview($preview)
+                }
                 if picking || !selected.isEmpty { memberPicker }
                 // 保持同一个输入框，展开操作栏时保留光标和输入法的组词状态。
                 HStack(spacing: 4) {
+                    if attachmentsSupported { GroupFilePicker(files: $files) }
                     if !expanded { mentionButton }
                     TextField(
                         targets?.isEmpty == false
@@ -85,15 +104,15 @@ struct GroupComposer: View {
         .frame(maxWidth: SidekickStyle.readingWidth).frame(maxWidth: .infinity)
         .background(SidekickStyle.paper)
         .onChange(of: room.members) { selected = []; picking = false }
-        .onChange(of: text) { before, after in
-            requestID = UUID().uuidString
-            guard !after.isEmpty, let targets else { return }
-            for member in (targets.isEmpty ? room.members : targets) {
-                effects.controller(member).onType(delta: after.count - before.count, text: after, cursor: after.count)
-            }
-        }
+        .onChange(of: files.map(\.id)) { requestID = UUID().uuidString }
+        .onChange(of: text) { requestID = UUID().uuidString }
         .onChange(of: selected) { requestID = UUID().uuidString }
         .onChange(of: discuss) { requestID = UUID().uuidString }
+        .onChange(of: mentionTarget?.seq) { _, _ in
+            guard let tool = mentionTarget?.tool, room.members.contains(tool) else { return }
+            selected.insert(tool)
+            picking = true
+        }
     }
 
     private var mentionButton: some View {
@@ -116,7 +135,11 @@ struct GroupComposer: View {
                         HStack(spacing: 4) {
                             if active { Image(systemName: picking ? "checkmark" : "xmark").font(.caption2.bold()) }
                             GroupPortrait(store: avatars, room: room, tool: member, size: 21)
-                            Text(verbatim: "@" + member.capitalized)
+                            let display = room.identity(avatars, member).name
+                            let toolName = member.capitalized
+                            Text(verbatim: display.caseInsensitiveCompare(toolName) == .orderedSame
+                                 ? "@\(toolName)" : "\(display) · @\(toolName)")
+                                .lineLimit(1)
                         }
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(active ? SidekickStyle.accent : Color.primary)
@@ -136,7 +159,15 @@ struct GroupComposer: View {
         if targets == nil {
             Text("请检查 @ 成员名称").font(.caption).foregroundStyle(.red)
         } else if count == 1 {
-            Text("群内可见").font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 4) {
+                Image(systemName: "eye").font(.caption2)
+                Text("群内可见")
+            }
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 10).frame(minHeight: 32)
+            .background(SidekickStyle.surface, in: Capsule())
+            .overlay(Capsule().strokeBorder(SidekickStyle.rule))
         } else {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -153,7 +184,7 @@ struct GroupComposer: View {
                         .frame(minHeight: 44).contentShape(Rectangle())
                     }.toggleStyle(.button).buttonStyle(.plain)
                     Text(String(format: NSLocalizedString("最多 %lld 次调用", comment: ""), discuss ? count + 1 : count))
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption.weight(.medium)).foregroundStyle(.primary.opacity(0.72))
                 }
             }
         }
@@ -165,10 +196,10 @@ struct GroupComposer: View {
         } else if running {
             Button("停止讨论", systemImage: "stop.fill") {
                 let command: Fields = ["action": "stop", "group_id": room.id, "request_id": room.run]
-                Task { _ = await submit(command) }
+                Task { _ = await submit(command, []) }
             }.labelStyle(.iconOnly).buttonStyle(MessageButtonStyle())
         } else {
-            ComposerSendButton(ready: targets != nil && (1...8192).contains(trimmed.utf8.count), action: send)
+            ComposerSendButton(ready: targets != nil && trimmed.utf8.count <= 8192 && (!trimmed.isEmpty || !files.isEmpty) && (files.isEmpty || attachmentsSupported), action: send)
                 .accessibilityLabel("发送到群聊")
                 .accessibilityIdentifier("groupSend")
         }

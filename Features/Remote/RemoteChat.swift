@@ -33,6 +33,17 @@ final class MediaPayload {
     }
 }
 
+/// 一条会话或一个群独享读取队列与缓存。原件和内嵌预览复用同一次读取。
+@MainActor final class MediaCache {
+    let payloads = NSCache<NSString, MediaPayload>()
+    var reading = Set<String>()
+
+    init() {
+        payloads.totalCostLimit = 24 * 1024 * 1024
+        payloads.countLimit = 36
+    }
+}
+
 @MainActor @Observable
 final class RemoteChat {
     let entry: RemoteEntry
@@ -86,8 +97,7 @@ final class RemoteChat {
     var quote: ChatMessage?
     var error: String?
     var panel: ChatPanel?
-    @ObservationIgnored let mediaCache = NSCache<NSString, MediaPayload>()
-    @ObservationIgnored var readingMedia = Set<String>()
+    @ObservationIgnored let mediaCache = MediaCache()
     var preview: URL?
     var progress: FileTransfer?
     @ObservationIgnored var saveDownload: ((DownloadItem) throws -> Void)?
@@ -116,8 +126,6 @@ final class RemoteChat {
 
     init(entry: RemoteEntry, link: any ChatChannel, nativePTY: Bool = false) {
         pty = nativePTY && entry.terminal && !entry.sessionID.isEmpty ? PTYStream(id: entry.sessionID) : nil
-        mediaCache.totalCostLimit = 24 * 1024 * 1024
-        mediaCache.countLimit = 36
         self.entry = entry
         self.link = link
         conversation = entry.conversation
@@ -343,7 +351,7 @@ final class RemoteChat {
             }
         }
         disconnect()
-        mediaCache.removeAllObjects()
+        mediaCache.payloads.removeAllObjects()
         clearPreview()
     }
 

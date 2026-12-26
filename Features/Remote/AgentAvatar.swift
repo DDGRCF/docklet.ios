@@ -12,7 +12,8 @@ struct AgentIdentity: Equatable, Sendable {
 
     init(tool: String, portrait: Int? = nil, name: String = "", bio: String = "") {
         self.tool = tool
-        self.portrait = max(0, min(PixelStack.characters.count - 1, portrait ?? PixelStack.defaultSlot(for: tool)))
+        let slot = portrait ?? PixelStack.defaultSlot(for: tool)
+        self.portrait = CabinCatalog.valid(slot) ? slot : PixelStack.defaultSlot(for: tool)
         self.name = name.isEmpty ? tool : name
         self.bio = bio
     }
@@ -49,7 +50,7 @@ final class AgentIdentities {
         guard !trimmed.isEmpty,
               let record = storageDict()[fullKey(trimmed)],
               let slot = record["avatar"] as? Int,
-              PixelStack.characters.indices.contains(slot) else { return nil }
+              CabinCatalog.valid(slot) else { return nil }
         let name = (record["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? tool
         let bio = record["bio"] as? String ?? ""
         return AgentIdentity(tool: tool, portrait: slot, name: name, bio: bio)
@@ -65,7 +66,7 @@ final class AgentIdentities {
         var dict = storageDict()
         let cleanName = String(item.name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(24))
         dict[fullKey(trimmed)] = [
-            "avatar": max(0, min(PixelStack.characters.count - 1, item.portrait)),
+            "avatar": CabinCatalog.valid(item.portrait) ? item.portrait : PixelStack.defaultSlot(for: item.tool),
             "name": cleanName.isEmpty ? item.tool : cleanName,
             "bio": String(item.bio.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80)),
         ]
@@ -92,7 +93,7 @@ final class AgentIdentities {
               let dict = defaults.dictionary(forKey: defaultsKey) as? [String: [String: Any]],
               let record = dict["\(stationId)/\(key)"],
               let slot = record["avatar"] as? Int,
-              PixelStack.characters.indices.contains(slot) else { return nil }
+              CabinCatalog.valid(slot) else { return nil }
         let name = (record["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? tool
         let bio = record["bio"] as? String ?? ""
         return AgentIdentity(tool: tool, portrait: slot, name: name, bio: bio)
@@ -138,12 +139,17 @@ enum PixelImageRenderer {
         )
     }
 
-    /// 渲染 192×192（96×2 整数倍最近邻）圆形像素头像 PNG，供 `UNNotificationAttachment` 使用。
-    static func notificationPNG(slot: Int, mood: String = "idle") -> Data? {
+    static func still(_ slot: Int, pose: StackPose, step: Int = 0) -> CGImage? {
+        if CabinCatalog.usesAtlas(slot) { return CabinSprites.frame(slot, CabinSprites.clip(pose.mood), step) }
         let n = PixelStack.resolution
         var pixels = Array(repeating: UInt32(0), count: n * n)
         var mask = Array(repeating: false, count: n * n)
-        let ch = PixelStack.character(slot: slot)
+        PixelStack.render(character: PixelStack.character(slot: slot), pose: pose, out: &pixels, maskScratch: &mask)
+        return makeCGImage(from: pixels, size: n)
+    }
+
+    /// 供 UNNotificationAttachment 使用的圆形像素头像 PNG。
+    static func notificationPNG(slot: Int, mood: String = "idle") -> Data? {
         let badge: String? = switch mood {
         case "done": "ok"
         case "approval": "approve"
@@ -153,8 +159,7 @@ enum PixelImageRenderer {
         default: nil
         }
         let pose = StackPose(yaw: 0, mood: mood, laptop: mood == "working", badge: badge)
-        PixelStack.render(character: ch, pose: pose, out: &pixels, maskScratch: &mask)
-        guard let cg = makeCGImage(from: pixels, size: n) else { return nil }
+        guard let cg = still(slot, pose: pose, step: 4) else { return nil }
         let outSize = 192
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
@@ -164,7 +169,7 @@ enum PixelImageRenderer {
             let rect = CGRect(x: 0, y: 0, width: outSize, height: outSize)
             ctx.cgContext.addEllipse(in: rect)
             ctx.cgContext.clip()
-            uiColor(from: ch.bgArgb).setFill()
+            uiColor(from: CabinCatalog.background(slot)).setFill()
             ctx.cgContext.fill(rect)
             ctx.cgContext.interpolationQuality = .none
             ctx.cgContext.translateBy(x: 0, y: CGFloat(outSize))
@@ -181,12 +186,7 @@ enum PixelImageRenderer {
     static func image(slot: Int) -> UIImage? {
         let key = NSNumber(value: slot)
         if let hit = cache.object(forKey: key) { return hit }
-        let n = PixelStack.resolution
-        var pixels = Array(repeating: UInt32(0), count: n * n)
-        var mask = Array(repeating: false, count: n * n)
-        PixelStack.render(character: PixelStack.character(slot: slot), pose: StackPose(yaw: 0, mood: "idle"),
-                          out: &pixels, maskScratch: &mask)
-        guard let cg = PixelImageRenderer.makeCGImage(from: pixels, size: n) else { return nil }
+        guard let cg = PixelImageRenderer.still(slot, pose: StackPose(yaw: 0, mood: "idle")) else { return nil }
         let img = UIImage(cgImage: cg)
         cache.setObject(img, forKey: key)
         return img
@@ -348,7 +348,7 @@ struct AgentAvatar: View {
             }
         }
         .frame(width: size, height: size)
-        .background(PixelImageRenderer.color(from: character.bgArgb))
+        .background(PixelImageRenderer.color(from: CabinCatalog.background(identity.portrait)))
         .clipShape(Circle())
         .overlay(Circle().strokeBorder(Color(red: 0.13, green: 0.14, blue: 0.31).opacity(0.14), lineWidth: 0.75))
         .accessibilityHidden(true)
@@ -362,6 +362,14 @@ struct AgentAvatar: View {
             while !Task.isCancelled {
                 elapsedMs = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
                 let inter = controller?.sample() ?? StackInteraction()
+                if CabinCatalog.usesAtlas(identity.portrait) {
+                    let clip: CabinClip = yawOverride != nil ? .orbit : (inter.tapProgress > 0 ? .earRight : CabinSprites.clip(action))
+                    let step = yawOverride.map { Int(($0 * 8 / Float.pi).rounded()) } ?? (elapsedMs / 78)
+                    if let cg = CabinSprites.frame(identity.portrait, clip, step) { frameImage = UIImage(cgImage: cg) }
+                    if yawOverride != nil { break }
+                    do { try await Task.sleep(for: .milliseconds(78)) } catch { break }
+                    continue
+                }
                 var pose = PixelStack.pose(action, elapsedMs: elapsedMs, reduced: reduced, phaseOffsetMs: offset, interaction: inter)
                 if let yawOverride { pose.yaw = yawOverride }
                 PixelStack.render(character: character, pose: pose, out: &pixels, maskScratch: &mask)
@@ -398,13 +406,14 @@ func avatarCharacterLabel(_ id: String) -> String {
     NSLocalizedString("avatar.\(id)", comment: "")
 }
 
-/// 单会话像素头像编辑面板：360° 拖动旋转、点击爆粒子/三连戳晕眩、24 个动作预览、9 大物种选择与恢复默认。
+/// 单会话像素头像编辑面板：360° 拖动旋转、点击爆粒子/三连戳晕眩、分组选择与恢复默认。
 struct AgentAvatarEditor: View {
     let store: AgentIdentities
     let sessionKey: String
     let tool: String
     @State private var draft: AgentIdentity
     @State private var hasCustom: Bool
+    @State private var section: Int
     @State private var preview = "wave"
     @State private var dragYaw: Float = 0
     @State private var dragging = false
@@ -417,7 +426,9 @@ struct AgentAvatarEditor: View {
         self.sessionKey = sessionKey
         self.tool = tool
         let existing = store.getOrNull(sessionKey, tool: tool)
-        _draft = State(initialValue: store.draftOrDefault(sessionKey, tool: tool))
+        let initial = store.draftOrDefault(sessionKey, tool: tool)
+        _draft = State(initialValue: initial)
+        _section = State(initialValue: CabinCatalog.groups.firstIndex { $0.contains(initial.portrait) } ?? 0)
         _hasCustom = State(initialValue: existing != nil)
     }
 
@@ -448,7 +459,7 @@ struct AgentAvatarEditor: View {
                     )
                     Text("avatar.drag_hint").font(.caption).foregroundStyle(.secondary)
                     Menu {
-                        ForEach(PixelStack.actions, id: \.self) { action in
+                        ForEach(!CabinCatalog.usesAtlas(draft.portrait) ? PixelStack.actions : ["idle","wave","jump","thinking","shy","spin"], id: \.self) { action in
                             Button {
                                 preview = action
                                 dragYaw = 0
@@ -463,34 +474,35 @@ struct AgentAvatarEditor: View {
                             Image(systemName: "chevron.down")
                         }.font(.subheadline).frame(minHeight: 40)
                     }
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(Array(PixelStack.characters.indices), id: \.self) { idx in
-                                let ch = PixelStack.character(slot: idx)
-                                Button {
-                                    draft.portrait = idx
-                                    dragYaw = 0
-                                    controller.tap()
-                                } label: {
-                                    VStack(spacing: 4) {
-                                        AgentAvatar(identity: AgentIdentity(tool: tool, portrait: idx, name: draft.name),
-                                                    size: 52, phase: draft.portrait == idx ? "wave" : "still")
-                                            .overlay(alignment: .bottomTrailing) {
-                                                if draft.portrait == idx {
-                                                    Image(systemName: "checkmark.circle.fill")
-                                                        .foregroundStyle(.white, SidekickStyle.action)
-                                                }
+                    Picker("avatar.gallery", selection: $section) {
+                        Text("avatar.dolls").tag(0)
+                        Text("avatar.animals").tag(1)
+                        Text("avatar.blocks").tag(2)
+                        Text("avatar.cubeDolls").tag(3)
+                    }.pickerStyle(.segmented)
+                    HStack(spacing: 10) {
+                        ForEach(CabinCatalog.groups[section], id: \.self) { idx in
+                            Button {
+                                draft.portrait = idx
+                                dragYaw = 0
+                                preview = "wave"
+                                controller.tap()
+                            } label: {
+                                VStack(spacing: 4) {
+                                    AgentAvatar(identity: AgentIdentity(tool: tool, portrait: idx), size: 68, phase: "still")
+                                        .overlay(alignment: .bottomTrailing) {
+                                            if draft.portrait == idx {
+                                                Image(systemName: "checkmark.circle.fill")
+                                                    .foregroundStyle(.white, SidekickStyle.action)
                                             }
-                                        Text(verbatim: avatarCharacterLabel(ch.id))
-                                            .font(.caption2.weight(.medium))
-                                            .foregroundStyle(.primary)
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityAddTraits(draft.portrait == idx ? .isSelected : [])
-                            }
-                        }.padding(.vertical, 6)
-                    }
+                                        }
+                                    Text(verbatim: avatarCharacterLabel(CabinCatalog.name(idx)))
+                                        .font(.caption.weight(.medium)).lineLimit(1)
+                                }.frame(maxWidth: .infinity)
+                            }.buttonStyle(.plain)
+                            .accessibilityAddTraits(draft.portrait == idx ? .isSelected : [])
+                        }
+                    }.padding(.vertical, 6)
                     TextField("avatar.nickname", text: $draft.name)
                         .onChange(of: draft.name) { _, value in draft.name = String(value.prefix(24)) }
                     TextField("avatar.bio", text: $draft.bio)

@@ -110,6 +110,7 @@ message AgentGroupRequest {
   string request_id = 7; // Create/send idempotency key, or targeted run for stop.
   uint64 revision = 8; // Optimistic concurrency. For get, omit unchanged snapshots.
   bool brief = 9; // Independent answers only.
+  repeated string attachment_ids = 10; // Ordered, issued by this group only.
 }
 
 message AgentGroupPost {
@@ -120,6 +121,7 @@ message AgentGroupPost {
   uint64 topic_seq = 5; // Originating user message.
   repeated string mentions = 6;
   string request_id = 7;
+  repeated MediaPart attachments = 8; // Metadata only, never a local path.
 }
 
 message AgentGroup {
@@ -136,6 +138,7 @@ message AgentGroupResponse {
   repeated AgentGroup groups = 1;
   AgentGroup group = 2;
   repeated string available = 3;
+  bool attachments_supported = 4;
 }
 
 // One coordinator per registered workspace. Unknown actions are rejected.
@@ -494,6 +497,7 @@ message UploadMediaRequest {
   bytes data = 8;
   bool eof = 9;
   bytes sha256_plain = 10;
+  string group_id = 11; // Mutually exclusive with session_id.
 }
 
 message UploadMediaResponse {
@@ -502,6 +506,7 @@ message UploadMediaResponse {
   bool committed = 3;
   string rel_path = 4;
   bytes sha256_plain = 5;
+  string media_id = 6; // Group upload receipt, rel_path stays empty.
 }
 
 message HandoverSessionRequest {

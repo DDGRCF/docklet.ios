@@ -203,8 +203,10 @@ mod tests {
     #[test]
     fn agent_group_round_trip() -> Result<(), WireFailure> {
         for frame in [
-            json!({"version":3,"id":"4","agent_group":{"action":"send","group_id":"group-0000001","text":"hello","mentions":["pi"],"request_id":"request-000001","revision":"1"}}),
-            json!({"version":3,"reply_to":"4","agent_group_resp":{"group":{"id":"group-0000001","members":["pi","codex"],"revision":"2","posts":[{"seq":"1","author":"human","kind":"question","text":"hello","topic_seq":"1"}]}}}),
+            json!({"version":3,"id":"2","upload_media":{"upload_id":"example","group_id":"group-0000001","filename":"test.png","kind":1,"data":"AQI=","total_size":"2","eof":true}}),
+            json!({"version":3,"reply_to":"2","upload_media_resp":{"upload_id":"example","media_id":"agf-demo","committed":true,"next_offset":"2"}}),
+            json!({"version":3,"id":"4","agent_group":{"action":"send","attachment_ids":["agf-demo"],"group_id":"group-0000001","text":"hello","mentions":["pi"],"request_id":"request-000001","revision":"1"}}),
+            json!({"version":3,"reply_to":"4","agent_group_resp":{"attachments_supported":true,"group":{"id":"group-0000001","members":["pi","codex"],"revision":"2","posts":[{"seq":"1","author":"human","kind":"question","text":"hello","topic_seq":"1","attachments":[{"media_id":"agf-demo","filename":"test.png","size_bytes":"2","kind":1}]}]}}}),
         ] {
             let wire = encode(&frame.to_string())?;
             assert_eq!(serde_json::from_str::<Value>(&decode(&wire)?).unwrap(), frame);

@@ -32,8 +32,12 @@ struct AgentGroupsView: View {
                 if !client.loaded {
                     ProgressView()
                 } else if let room = client.room {
-                    GroupChat(room: room, avatars: avatars, busy: client.busy) { command in
-                        await client.submit(channel(), command)
+                    GroupChat(room: room, avatars: avatars, busy: client.busy, channel: channel,
+                              attachmentsSupported: client.attachmentsSupported) { command, files in
+                        if files.isEmpty { return await client.submit(channel(), command) }
+                        return await client.submit(channel(), command) { link in
+                            try await GroupMedia.upload(files, room: room.id, link: link, current: channel)
+                        }
                     }.id(room.id)
                 } else if client.rooms.isEmpty {
                     ContentUnavailableView {
@@ -47,9 +51,12 @@ struct AgentGroupsView: View {
                     List(client.rooms) { room in
                         Button { client.select(room) } label: {
                             HStack {
-                                HStack(spacing: -9) {
+                                HStack(spacing: -10) {
                                     ForEach(room.members, id: \.self) { tool in
-                                        GroupPortrait(store: avatars, room: room, tool: tool, size: 32)
+                                        GroupPortrait(store: avatars, room: room, tool: tool, size: 30)
+                                            .padding(2)
+                                            .background(SidekickStyle.surface, in: Circle())
+                                            .overlay(Circle().strokeBorder(SidekickStyle.paper, lineWidth: 1.5))
                                     }
                                 }
                                 VStack(alignment: .leading) {
@@ -143,7 +150,7 @@ private struct GroupEditor: View {
                     }
                     if client.available.count < 2 { Text("工作站上至少需要两种可用工具（Codex、Claude、Pi）。") }
                 }
-                Text("成员使用工作站上的独立 CLI 进程，只传入近期群消息。成员的模型服务商会收到这些内容。")
+                Text("群内消息和附件对已配对设备可见。发言成员的模型服务商会收到近期群消息和本轮可解析的附件内容。")
                 if client.room != nil {
                     Text("新成员也能看到保留的群记录。")
                     Button("删除群聊", role: .destructive) { deleting = true }
@@ -176,76 +183,132 @@ private struct GroupChat: View {
     let room: AgentRoom
     let avatars: AgentIdentities
     let busy: Bool
-    let submit: @MainActor (Fields) async -> Bool
-    @State private var effects = GroupEffects()
+    let channel: @MainActor () -> (any ChatChannel)?
+    let attachmentsSupported: Bool
+    let submit: @MainActor (Fields, [PreviewFile]) async -> Bool
+    @State private var cache = MediaCache()
     @State private var editor: GroupEditorTarget?
-    @State private var showingRoom = false
+    @State private var mentionTarget: (seq: Int, tool: String)?
+    @State private var followBottom = true
+    @State private var unseen = false
 
     private func edit(_ tool: String) {
         if room.members.contains(tool) { editor = GroupEditorTarget(id: tool) }
     }
 
     var body: some View {
+        let typingMembers = room.typing
         ScrollViewReader { scroll in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 22) {
-                    if room.posts.isEmpty {
-                        VStack(spacing: 12) {
-                            HStack(spacing: 8) {
-                                ForEach(room.members, id: \.self) { member in
-                                    Button { edit(member) } label: {
-                                        GroupPortrait(store: avatars, room: room, tool: member, size: 60)
-                                    }.buttonStyle(.plain)
+            ZStack(alignment: .bottom) {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        if room.posts.isEmpty {
+                            VStack(spacing: 12) {
+                                HStack(spacing: 12) {
+                                    ForEach(room.members, id: \.self) { member in
+                                        Button { edit(member) } label: {
+                                            GroupPortrait(store: avatars, room: room, tool: member, size: 60)
+                                        }.buttonStyle(.plain)
+                                    }
                                 }
-                            }
-                            Text(room.members.map { room.identity(avatars, $0).name }.joined(separator: " · ")).font(.headline)
-                            Text("发条消息，和大家聊聊。").font(.subheadline).foregroundStyle(.secondary)
-                        }.frame(maxWidth: .infinity).padding(.vertical, 48)
+                                Text(room.members.map { room.identity(avatars, $0).name }.joined(separator: " · ")).font(.headline)
+                                Text("发条消息，和大家聊聊。").font(.subheadline).foregroundStyle(.secondary)
+                            }.frame(maxWidth: .infinity).padding(.vertical, 40)
+                        }
+                        ForEach(Array(room.posts.enumerated()), id: \.element.id) { index, post in
+                            let prev = index > 0 ? room.posts[index - 1] : nil
+                            let newTopic = index > 0 && (post.kind == "question" || (prev.map {
+                                let cur = post.fields.number("topic_seq")
+                                return cur > 0 && $0.fields.number("topic_seq") != cur
+                            } ?? false))
+                            VStack(alignment: .leading, spacing: 0) {
+                                if newTopic {
+                                    Divider().padding(.vertical, 14)
+                                } else if index > 0 {
+                                    Spacer().frame(height: (post.kind == "review" || post.kind == "summary") ? 12 : 14)
+                                }
+                                GroupPostView(post: post, room: room, avatars: avatars, cache: cache, channel: channel, edit: edit) { tool in
+                                    mentionTarget = ((mentionTarget?.seq ?? 0) + 1, tool)
+                                }
+                            }.id(post.id)
+                        }
+                        if !typingMembers.isEmpty {
+                            Spacer().frame(height: room.posts.isEmpty ? 0 : 14)
+                            VStack(alignment: .leading, spacing: 10) {
+                                ForEach(typingMembers, id: \.self) { tool in
+                                    GroupTypingRow(room: room, tool: tool, avatars: avatars)
+                                }
+                            }.id("typing-tail")
+                        }
+                        Color.clear.frame(height: 1).id("bottom-anchor")
+                            .onAppear { followBottom = true; unseen = false }
+                            .onDisappear { followBottom = false }
                     }
-                    ForEach(room.posts) { post in
-                        GroupPostView(post: post, room: room, avatars: avatars, edit: edit).id(post.id)
+                    .padding(.horizontal, 16).padding(.vertical, 14)
+                    .frame(maxWidth: SidekickStyle.readingWidth)
+                    .frame(maxWidth: .infinity)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .onChange(of: room.posts.last?.id, initial: true) { _, last in
+                    if followBottom {
+                        if let last { scroll.scrollTo(last, anchor: .bottom) }
+                    } else if last != nil {
+                        unseen = true
                     }
                 }
-                .padding(16)
-                .frame(maxWidth: SidekickStyle.readingWidth)
-                .frame(maxWidth: .infinity)
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .onChange(of: room.posts.last?.id, initial: true) { _, last in
-                if let last { scroll.scrollTo(last, anchor: .bottom) }
-            }
-        }
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                HStack(spacing: 6) {
-                    Text(verbatim: room.name).font(.headline).lineLimit(1)
-                    ForEach(room.members, id: \.self) { member in
-                        let controller = effects.controller(member)
-                        GroupPortrait(store: avatars, room: room, tool: member, size: 32,
-                                      phase: room.typing.contains(member) ? "thinking" : "idle", controller: controller)
-                            .frame(minHeight: 44).contentShape(Rectangle())
-                            .onTapGesture { _ = controller.tap() }
-                            .onLongPressGesture { edit(member) }
-                            .accessibilityAddTraits(.isButton)
-                            .accessibilityAction { edit(member) }
+                .onChange(of: typingMembers) { _, next in
+                    if followBottom && !next.isEmpty {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            scroll.scrollTo("typing-tail", anchor: .bottom)
+                        }
                     }
                 }
-            }
-            ToolbarItem(placement: .primaryAction) {
-                Button("伙伴小屋", systemImage: "house") { showingRoom = true }
+                if unseen {
+                    Button {
+                        unseen = false
+                        followBottom = true
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            scroll.scrollTo("bottom-anchor", anchor: .bottom)
+                        }
+                    } label: {
+                        Label("新消息", systemImage: "chevron.down")
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 12).padding(.vertical, 7)
+                            .background(SidekickStyle.prompt, in: Capsule())
+                            .overlay(Capsule().strokeBorder(SidekickStyle.accent.opacity(0.3), lineWidth: 0.5))
+                            .shadow(radius: 3, y: 1)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.bottom, 12)
+                }
             }
         }
-        .onChange(of: room.members) {
-            editor = nil
-            showingRoom = false
-        }
+        .onChange(of: room.members) { editor = nil }
         .sheet(item: $editor) { target in
             AgentAvatarEditor(store: avatars, sessionKey: room.avatarKey(target.id), tool: target.id)
         }
-        .sheet(isPresented: $showingRoom) {
-            GroupCompanionRoom(room: room, avatars: avatars)
+        GroupComposer(room: room, avatars: avatars, busy: busy, attachmentsSupported: attachmentsSupported, mentionTarget: mentionTarget, submit: submit)
+    }
+}
+
+private struct GroupTypingRow: View {
+    let room: AgentRoom
+    let tool: String
+    let avatars: AgentIdentities
+
+    var body: some View {
+        HStack(spacing: 9) {
+            GroupPortrait(store: avatars, room: room, tool: tool, size: 34)
+            HStack(spacing: 8) {
+                Text(verbatim: room.identity(avatars, tool).name + " · " +
+                     (room.stage == "review" ? NSLocalizedString("在看大家发言…", comment: "") : NSLocalizedString("思考中…", comment: "")))
+                    .font(.caption.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
+                ProgressView().controlSize(.mini)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 7)
+            .background(SidekickStyle.surface, in: .rect(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(SidekickStyle.rule, lineWidth: 0.5))
         }
-        GroupComposer(room: room, avatars: avatars, effects: effects, busy: busy, submit: submit)
     }
 }
 
@@ -253,7 +316,10 @@ private struct GroupPostView: View {
     let post: GroupMessage
     let room: AgentRoom
     let avatars: AgentIdentities
+    let cache: MediaCache
+    let channel: @MainActor () -> (any ChatChannel)?
     let edit: (String) -> Void
+    let mention: (String) -> Void
 
     var body: some View {
         if post.kind == "question" {
@@ -262,23 +328,65 @@ private struct GroupPostView: View {
                     Text(post.mentions.map { "@" + $0.capitalized }.joined(separator: "  "))
                         .font(.caption.weight(.medium)).foregroundStyle(SidekickStyle.accent)
                 }
-                Text(verbatim: post.text).textSelection(.enabled)
+                ForEach(post.attachments) { file in
+                    GroupAttachment(file: file, cache: cache, channel: channel)
+                }
+                if !post.text.isEmpty { Text(verbatim: post.text).textSelection(.enabled) }
             }
             .padding(.horizontal, 16).padding(.vertical, 11)
             .background(SidekickStyle.prompt, in: .rect(cornerRadius: 21))
-            .padding(.leading, 40)
+            .padding(.leading, 44)
             .frame(maxWidth: .infinity, alignment: .trailing)
         } else {
-            HStack(alignment: .top, spacing: 10) {
+            let followUp = post.kind == "review" || post.kind == "summary"
+            let memberPresent = room.members.contains(post.author)
+            HStack(alignment: .top, spacing: 9) {
                 Button { edit(post.author) } label: {
-                    GroupPortrait(store: avatars, room: room, tool: post.author, size: 40)
-                }.buttonStyle(.plain).disabled(!room.members.contains(post.author))
+                    GroupPortrait(store: avatars, room: room, tool: post.author, size: 38)
+                }.buttonStyle(.plain).disabled(!memberPresent)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(verbatim: room.identity(avatars, post.author).name)
-                        .font(.subheadline.weight(.semibold))
+                    HStack(spacing: 6) {
+                        Text(verbatim: room.identity(avatars, post.author).name)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        if followUp {
+                            Text("接话")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(SidekickStyle.accent)
+                                .padding(.horizontal, 6).padding(.vertical, 1)
+                                .background(SidekickStyle.accent.opacity(0.14), in: Capsule())
+                        }
+                        Spacer(minLength: 4)
+                        if post.kind != "error" && !post.text.isEmpty {
+                            Button {
+                                UIPasteboard.general.string = post.text
+                            } label: {
+                                Image(systemName: "doc.on.doc").font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 26, height: 26).contentShape(Rectangle())
+                            }.buttonStyle(.plain).accessibilityLabel("复制")
+                        }
+                        if memberPresent {
+                            Button {
+                                mention(post.author)
+                            } label: {
+                                Image(systemName: "at").font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 26, height: 26).contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                                .accessibilityLabel(Text(verbatim: "@ " + room.identity(avatars, post.author).name))
+                        }
+                    }
                     if post.kind == "error" {
                         Text(post.text == "timeout" ? NSLocalizedString("等待回答超时", comment: "") : NSLocalizedString("未收到有效回答", comment: ""))
                             .foregroundStyle(.red)
+                    } else if followUp {
+                        HStack(alignment: .top, spacing: 8) {
+                            RoundedRectangle(cornerRadius: 1)
+                                .fill(SidekickStyle.accent.opacity(0.45))
+                                .frame(width: 2)
+                            MessageProse(source: post.text, term: "")
+                        }.fixedSize(horizontal: false, vertical: true)
                     } else {
                         MessageProse(source: post.text, term: "")
                     }

@@ -2,11 +2,20 @@ import SwiftUI
 import ImageIO
 import QuickLookThumbnailing
 
+/// 让不同会话复用内嵌缩略图、可见性、类型判定与预览大小限制。
+struct AttachmentAccess {
+    let info: Timeline.Attachment
+    let connected: Bool
+    let read: @MainActor (Int) async throws -> MediaPayload
+    let open: @MainActor () -> Void
+}
+
 struct ChatAttachment: View {
     let chat: RemoteChat?
     let id: String
     let name: String
     let hash: Data
+    var access: AttachmentAccess? = nil
     @Environment(\.scenePhase) private var scene
     @State private var visible = false
     @State private var loading = false
@@ -14,12 +23,15 @@ struct ChatAttachment: View {
     @State private var cover: UIImage?
     @State private var excerpt: String?
 
-    private var info: Timeline.Attachment? { chat?.timeline.attachments[id] }
-    private var active: Bool { visible && scene == .active && chat?.connected == true }
+    private var info: Timeline.Attachment? { access?.info ?? chat?.timeline.attachments[id] }
+    private var connected: Bool { access?.connected ?? (chat?.connected == true) }
+    private var active: Bool { visible && scene == .active && connected }
     private var format: InlineMedia { info?.format ?? .file }
 
     var body: some View {
-        Button { chat?.download(id, name: name, expected: hash) } label: {
+        Button {
+            if let access { access.open() } else { chat?.download(id, name: name, expected: hash) }
+        } label: {
             VStack(alignment: .leading, spacing: 6) {
                 if let cover {
                     Image(uiImage: cover).resizable().scaledToFit()
@@ -46,7 +58,7 @@ struct ChatAttachment: View {
                 HStack(spacing: 8) {
                     AttachmentLabel(name: name, size: info?.size ?? 0, thumbnail: nil)
                     if loading { ProgressView().controlSize(.small) }
-                    else if chat != nil {
+                    else if chat != nil || access != nil {
                         Image(systemName: cover != nil || excerpt != nil ? "arrow.up.left.and.arrow.down.right" : "arrow.down.circle")
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
@@ -58,9 +70,9 @@ struct ChatAttachment: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityHint(chat == nil ? NSLocalizedString("离线副本不包含附件", comment: "") : NSLocalizedString("打开原件", comment: ""))
+        .accessibilityHint(chat == nil && access == nil ? NSLocalizedString("离线副本不包含附件", comment: "") : NSLocalizedString("打开原件", comment: ""))
         .accessibilityIdentifier(cover == nil && excerpt == nil ? "attachment" : "inlinePreview")
-        .disabled(id.isEmpty || chat?.busy != false || chat?.connected != true)
+        .disabled(id.isEmpty || chat?.busy == true || !connected)
         .onScrollVisibilityChange(threshold: format == .video ? 0.1 : 0.05) { visible = $0 }
         .task(id: active) {
             guard active else {
@@ -74,7 +86,7 @@ struct ChatAttachment: View {
     }
 
     private func loadPreview() async {
-        guard let chat, let info, !id.isEmpty else { return }
+        guard let info, !id.isEmpty else { return }
         failed = false
         do {
             if let hint = info.thumbnail {
@@ -87,7 +99,10 @@ struct ChatAttachment: View {
             try await Task.sleep(for: .milliseconds(format == .video ? 240 : 160))
             loading = true
             defer { if !Task.isCancelled { loading = false } }
-            let payload = try await chat.readMedia(id, expected: hash, limit: limit)
+            let payload: MediaPayload
+            if let access { payload = try await access.read(limit) }
+            else if let chat { payload = try await chat.readMedia(id, expected: hash, limit: limit) }
+            else { return }
             try Task.checkCancellation()
             let image: UIImage?
             switch format {

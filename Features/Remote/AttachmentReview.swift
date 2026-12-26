@@ -10,8 +10,9 @@ struct AttachmentSelection: Identifiable {
 }
 
 struct AttachmentReview: View {
-    let chat: RemoteChat
+    let chat: RemoteChat?
     let selection: AttachmentSelection
+    var addToDraft: (([PreviewFile]) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var files: [PreviewFile] = []
     @State private var errors: [String] = []
@@ -41,12 +42,16 @@ struct AttachmentReview: View {
                     if loading { ProgressView("正在准备预览…") }
                     if files.isEmpty && !loading { Text("没有待上传的附件").foregroundStyle(.secondary) }
                 } footer: {
-                    Text("点文件名查看预览。确认后上传到工作区并把路径插入草稿，仍需点发送。")
+                    if addToDraft != nil {
+                        Text("点文件名预览，发送时才上传。群内可见，本轮发言成员的模型服务商会收到可解析的内容。")
+                    } else {
+                        Text("点文件名查看预览。确认后上传到工作区并把路径插入草稿，仍需点发送。")
+                    }
                 }
                 ForEach(errors.indices, id: \.self) { i in
                     Text(verbatim: errors[i]).font(.footnote).foregroundStyle(.red)
                 }
-                if uploading, let progress = chat.progress {
+                if uploading, let chat, let progress = chat.progress {
                     Section {
                         ProgressView(value: Double(progress.completed), total: Double(max(progress.total, 1))) {
                             Text(verbatim: progress.name)
@@ -55,8 +60,15 @@ struct AttachmentReview: View {
                             .disabled(progress.committing || progress.cancelled)
                     }
                 }
-                Button(String(format: NSLocalizedString("上传并引用（%1$@）", comment: ""), "\(files.count)")) { upload() }
-                    .disabled(loading || files.isEmpty || chat.busy || !chat.canWrite || uploading)
+                if let addToDraft {
+                    Button("添加到草稿") {
+                        addToDraft(files)
+                        dismiss()
+                    }.disabled(loading || files.isEmpty)
+                } else if let chat {
+                    Button(String(format: NSLocalizedString("上传并引用（%1$@）", comment: ""), "\(files.count)")) { upload() }
+                        .disabled(loading || files.isEmpty || chat.busy || !chat.canWrite || uploading)
+                }
             }
             .navigationTitle("确认附件")
             .navigationBarTitleDisplayMode(.inline)
@@ -94,7 +106,7 @@ struct AttachmentReview: View {
     }
 
     private func upload() {
-        guard chat.canWrite, !chat.busy, !uploading else { return }
+        guard let chat, chat.canWrite, !chat.busy, !uploading else { return }
         chat.perform {
             uploading = true
             defer { uploading = false; chat.progress = nil }
