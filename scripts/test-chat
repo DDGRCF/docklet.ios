@@ -6,8 +6,9 @@ xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library \
     Packages/SidekickKit/Sources/Domain/{ChatMessage,DownloadItem,FrameFields,Timeline,InlineMedia,ComposerToken,ProseSection,SessionOptions}.swift Tests/ChatContract.swift -o build/chat-contract
 build/chat-contract
 xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library \
-    Packages/SidekickKit/Sources/Domain/{ChatMessage,DownloadItem,FrameFields,Timeline,InlineMedia,RemoteEntry,HistoryGroup,SessionOptions}.swift \
-    Packages/SidekickKit/Sources/Session/{ChatChannel,PTYStream}.swift Features/Remote/RemoteChat.swift \
+    Packages/SidekickKit/Sources/Domain/{ChatMessage,DownloadItem,FrameFields,Timeline,InlineMedia,RemoteEntry,HistoryGroup,SessionOptions,SessionProjects}.swift \
+    Packages/SidekickKit/Sources/Session/{ChatChannel,PTYStream,DesktopCandidates}.swift Features/Remote/RemoteChat.swift \
+    Features/Chat/Components/ConversationTranscript.swift Features/Groups/GroupTaskPrompt.swift Tests/ConversationTranscriptContract.swift Tests/WorkstationContract.swift \
     Tests/RemoteContract.swift -o build/remote-contract
 build/remote-contract
 xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library \
@@ -24,8 +25,8 @@ xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library \
     Shared/SessionSignal.swift Packages/SidekickKit/Sources/{Domain/FrameFields,Session/ChatChannel,Session/DesktopSession}.swift \
     Tests/DesktopContract.swift -o build/desktop-contract
 build/desktop-contract
-xcrun swift test --package-path Packages/BotMotion --jobs 1
+scripts/test-avatars
 xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library \
     Packages/SidekickKit/Sources/{Domain/FrameFields,Session/ChatChannel}.swift \
-    Features/Groups/GroupClient.swift Tests/GroupContract.swift -o build/group-contract
+    Features/Groups/{GroupClient,GroupTaskPrompt,GroupDecisionWindow}.swift Tests/GroupContract.swift -o build/group-contract
 build/group-contract

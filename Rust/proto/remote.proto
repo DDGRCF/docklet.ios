@@ -96,21 +96,58 @@ message Frame {
     RigResponse rig_resp = 95;
     AgentGroupRequest agent_group = 96;
     AgentGroupResponse agent_group_resp = 97;
+    DesktopSessionsRequest desktop_sessions = 98;
+    DesktopSessionsResponse desktop_sessions_resp = 99;
   }
 }
 
 // agent_group_v1. The authenticated Bridge owns authorship, prompts and turns.
+// Keyed by the existing member ID. Blank model means the workstation default.
+// Bound sessions use their own model. Only the opaque ID pair is stored.
+message AgentGroupMember {
+  string tool = 1;
+  string name = 2;
+  string role = 3;
+  string model = 4;
+  string session_id = 5;
+  string conversation_id = 6;
+  bool automatic = 7; // Assigned by the Bridge. Never select an unrelated existing session.
+}
+
+// Native session picker. No private timeline, credentials, prompts or tool output.
+message AgentGroupSession {
+  string tool = 1;
+  string session_id = 2;
+  string conversation_id = 3;
+  string title = 4;
+  string model = 5;
+  string state = 6; // idle, working, approval, input
+  repeated string models = 7;
+  string cwd = 8;
+}
+
+// Visible member name in this group, without the avatar, session or private profile.
+message AgentGroupName {
+  string tool = 1;
+  string name = 2;
+}
+
 message AgentGroupRequest {
   string action = 1; // list, create, get, edit, send, stop, delete
   string group_id = 2;
   string name = 3;
   repeated string members = 4;
   string text = 5;
-  repeated string mentions = 6; // Empty selects all. Only explicit IDs select speakers.
+  repeated string mentions = 6; // Empty starts everyone. Otherwise these members answer first.
   string request_id = 7; // Create/send idempotency key, or targeted run for stop.
   uint64 revision = 8; // Optimistic concurrency. For get, omit unchanged snapshots.
   bool brief = 9; // Independent answers only.
   repeated string attachment_ids = 10; // Ordered, issued by this group only.
+  repeated AgentGroupMember profiles = 11; // Explicit profile updates on create/edit only.
+  bool work_sessions = 12; // Start ordinary native sessions for unbound speakers on send.
+  bool allow_listeners = 13; // Opt in to other members reading this turn and deciding whether to contribute. Ignored for brief.
+  repeated AgentGroupName display_names = 14; // Send only. Fallback for members without a group nickname.
+  string continue_run_id = 15; // Optional on send. Only amend this specific discussion, never an unrelated run.
 }
 
 message AgentGroupPost {
@@ -122,6 +159,8 @@ message AgentGroupPost {
   repeated string mentions = 6;
   string request_id = 7;
   repeated MediaPart attachments = 8; // Metadata only, never a local path.
+  repeated AgentGroupName display_names = 9; // Public name snapshot on this topic’s question.
+  uint64 continues_topic = 10; // Sequence of the user message amended while the group was working.
 }
 
 message AgentGroup {
@@ -129,9 +168,12 @@ message AgentGroup {
   string name = 2;
   repeated string members = 3;
   uint64 revision = 4;
-  string stage = 5; // idle, answer, review, summary, stopped, interrupted
+  string stage = 5; // idle, answer, review, updating, summary, stopped, interrupted
   string run_id = 6; // Nonempty only for a running discussion.
-  repeated AgentGroupPost posts = 7; // Bounded tail, omitted in list.
+  repeated AgentGroupPost posts = 7; // List contains only a short public preview, no media IDs.
+  repeated AgentGroupMember profiles = 8;
+  repeated string speakers = 9; // Current dispatch, including the actual next reviewer.
+  int64 updated_unix_ms = 10;
 }
 
 message AgentGroupResponse {
@@ -139,6 +181,11 @@ message AgentGroupResponse {
   AgentGroup group = 2;
   repeated string available = 3;
   bool attachments_supported = 4;
+  bool profiles_supported = 5;
+  repeated AgentGroupSession sessions = 6;
+  bool auto_sessions_supported = 7;
+  bool listeners_supported = 8; // Understands allow_listeners and optional progress-driven follow-ups.
+  bool interjections_supported = 9; // Accepts a new user message while the named discussion is active.
 }
 
 // One coordinator per registered workspace. Unknown actions are rejected.
@@ -333,6 +380,13 @@ message Session {
   string status_text = 12;
   int64 activity_since_unix_ms = 13;
   string last_reply_preview = 14;
+  // Current task snapshot. No prompts, tool arguments or result text.
+  repeated SessionTask tasks = 15;
+}
+
+message SessionTask {
+  string id = 1;
+  string state = 2; // starting, running, dispatched, completed, failed, stopped, previous
 }
 
 message ListSessionsRequest {
@@ -344,6 +398,23 @@ message ListSessionsResponse {
   repeated Session sessions = 1;
   // Optional latest observed provider quota snapshots keyed by canonical tool name.
   map<string, QuotaInfo> tool_quotas = 2;
+}
+
+// desktop_sessions_v1. Only an explicit scan enumerates external agents.
+message DesktopSessionsRequest {
+  string action = 1; // scan, status, claim
+  string token = 2; // Issued to this connection. No client-supplied PID or path.
+}
+
+message DesktopCandidate {
+  string token = 1;
+  HistoryEntry entry = 2;
+  string mode = 3; // attach (live terminal), wait, resume, view
+}
+
+message DesktopSessionsResponse {
+  repeated DesktopCandidate candidates = 1;
+  Session session = 2;
 }
 
 // A stored provider conversation, live or not.

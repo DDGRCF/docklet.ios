@@ -18,13 +18,21 @@ struct Timeline {
     private(set) var streaming: Fields = [:]
     private(set) var lastEvent = 0
 
+    var latestSequence: Int { entries.keys.max() ?? 0 }
+
+    mutating func prepareReconnect() {
+        lastEvent = 0
+        streaming = [:]
+    }
+
     var earliest: Fields? {
         guard let seq = entries.keys.min(), let id = anchors[seq], !id.isEmpty else { return nil }
         return ["seq": String(seq), "message_id": id]
     }
 
     mutating func accept(event: Int) -> Bool {
-        guard event > lastEvent || event == 0 else { return false }
+        if event == 0 { return true }
+        guard event > lastEvent else { return false }
         lastEvent = event
         return true
     }

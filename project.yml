@@ -27,6 +27,7 @@ targets:
       properties:
         CFBundleDisplayName: Docklet
         NSSupportsLiveActivities: true
+        NSMotionUsageDescription: "根据设备倾斜调整伙伴的视线与重心。部分机型可能不支持此功能。"
         NSLocalNetworkUsageDescription: "与已配对的工作站直接传输共享画面和获准的键鼠输入。"
     dependencies:
       - package: BotMotion
@@ -40,7 +41,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.ddgrcf.sidekick
         SWIFT_INCLUDE_PATHS: "$(SRCROOT)/Generated"
         LIBRARY_SEARCH_PATHS: "$(SRCROOT)/Generated"
-        OTHER_LDFLAGS: "$(inherited) -lsidekick_wire -lsqlite3"
+        OTHER_LDFLAGS: "$(inherited) -lsidekick_wire -lsqlite3 -lc++ -framework Accelerate"
         INFOPLIST_KEY_NSCameraUsageDescription: "扫描工作站提供的配对二维码。"
         MARKETING_VERSION: "0.19.0"
         CURRENT_PROJECT_VERSION: "26"

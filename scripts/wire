@@ -14,3 +14,7 @@ target/debug/bindings generate --library target/debug/libsidekick_wire.dylib --l
 mv ../Generated/sidekick_wireFFI.modulemap ../Generated/module.modulemap
 IPHONEOS_DEPLOYMENT_TARGET=26.0 cargo build --locked --release --lib --target "$triple"
 cp "target/$triple/release/libsidekick_wire.a" ../Generated/
+# 静态引擎仅负责可选的无声动作。断网或没有 CMake 时仍可连接工作站和使用普通头像。
+if ! ../scripts/decision "$1"; then
+    echo "伙伴本地模型引擎构建失败，本次应用不提供 d1 推理。" >&2
+fi

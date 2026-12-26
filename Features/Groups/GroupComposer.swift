@@ -3,205 +3,262 @@ import QuickLook
 
 struct GroupComposer: View {
     let room: AgentRoom
-    let avatars: AgentIdentities
-    let busy: Bool
-    let attachmentsSupported: Bool
-    var mentionTarget: (seq: Int, tool: String)? = nil
-    let submit: @MainActor (Fields, [PreviewFile]) async -> Bool
+    let faces: GroupFaces
+    let names: [String: String]
+    let reactions: GroupReactions
+    @Environment(\.scenePhase) private var phase
+    let client: GroupClient
+    let space: GroupHost
+    let mentionTarget: (seq: Int, tool: String)?
     @State private var files: [PreviewFile] = []
+    @State private var media = GroupMedia()
     @State private var preview: URL?
     @State private var text = ""
+    @State private var cursor = 0
     @State private var selected: Set<String> = []
     @State private var discuss = true
     @State private var requestID = UUID().uuidString
+    @State private var submitting: Task<Void, Never>?
+    @State private var picking = false
+    @State private var focused = false
 
-    private var targets: [String]? { room.targets(text, selected: selected) }
-    private var count: Int { targets?.isEmpty == false ? targets?.count ?? 0 : room.members.count }
+    private var tags: GroupMentions { GroupMentions(names) }
+    private var targets: [String]? {
+        room.targets(text, selected: selected, names: names, allowUnknown: discuss && client.listenersSupported)
+    }
     private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var query: Range<String.Index>? {
+        guard focused, cursor >= 0, cursor <= text.utf16.count,
+              let range = Range(NSRange(location: cursor, length: 0), in: text) else { return nil }
+        return tags.query(in: text, cursor: range.lowerBound)
+    }
+    private var expanded: Bool { !files.isEmpty || focused || !text.isEmpty || picking || !selected.isEmpty }
+    private var running: Bool { !room.run.isEmpty }
+    private var hasDraft: Bool { !trimmed.isEmpty || !files.isEmpty }
+
+    private func acknowledge() {
+        files = []
+        media.reset()
+        selected = []
+        text = ""
+        cursor = 0
+        picking = false
+        focused = false
+        client.failed = false
+        requestID = UUID().uuidString
+    }
 
     private func send() {
-        guard let targets else { return }
-        let command: Fields = ["action": "send", "group_id": room.id, "revision": String(room.revision),
-                               "request_id": requestID, "text": trimmed, "mentions": targets, "brief": !discuss]
-        Task {
-            if await submit(command, files) {
-                files = []
-                text = ""
-                selected = []
-                picking = false
-                requestID = UUID().uuidString
+        guard !client.busy, submitting == nil, let targets,
+              let command = client.sendCommand(room, request: requestID, text: trimmed, targets: targets,
+                                               discuss: discuss, names: names) else { return }
+        let draft = files
+        submitting = Task {
+            defer { submitting = nil }
+            let sent: Bool
+            if draft.isEmpty {
+                sent = await client.submit(space.link, command)
+            } else {
+                sent = await client.submit(space.link, command) { link in
+                    try await media.upload(draft, room: room.id, link: link) { space.link }
+                }
             }
+            if sent {
+                if let current = client.room, phase == .active, !space.linkedChat {
+                    reactions.sent(previous: room, current: current, command: command, faces: faces, sessions: client.sessions)
+                }
+                acknowledge()
+            } else if client.invalidateReceipts { media.reset() }
         }
     }
 
-    @State private var picking = false
-    @FocusState private var focused: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private var expanded: Bool { !files.isEmpty || focused || !text.isEmpty || picking || !selected.isEmpty }
-    private var running: Bool { !room.run.isEmpty }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if room.stage != "idle" && !running {
-                HStack(spacing: 8) {
-                    Text(groupStageName(room.stage))
-                        .font(.footnote).foregroundStyle(.secondary).lineLimit(1)
-                }.padding(.leading, 8)
+            if room.stage == "updating" || (room.stage != "idle" && !running) {
+                Text(groupStageName(room.stage)).font(.footnote).foregroundStyle(.secondary)
+            }
+            if room.stage == "stopped" && room.profiles.values.contains(where: \.bound) {
+                Text("已投递的任务请在原会话中停止。").font(.caption).foregroundStyle(.secondary)
+            }
+            if !files.isEmpty && discuss && client.listenersSupported {
+                Text("允许接话时，其他成员也能读取本轮附件。").font(.caption).foregroundStyle(.secondary)
             }
             VStack(alignment: .leading, spacing: 0) {
-                if !files.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack {
-                            ForEach(files) { file in
-                                HStack(spacing: 0) {
-                                    Button { preview = file.url } label: {
-                                        AttachmentLabel(name: file.name, size: file.size, thumbnail: nil)
-                                            .frame(maxWidth: 168)
-                                    }.buttonStyle(.plain)
-                                    Button("移除", systemImage: "xmark.circle.fill") {
-                                        files.removeAll { $0.id == file.id }
-                                    }.labelStyle(.iconOnly).frame(width: 44, height: 44)
-                                }.padding(.leading, 6).background(.primary.opacity(0.05), in: .rect(cornerRadius: 12))
-                            }
-                        }
-                    }.quickLookPreview($preview)
-                }
-                if picking || !selected.isEmpty { memberPicker }
-                // 保持同一个输入框，展开操作栏时保留光标和输入法的组词状态。
-                HStack(spacing: 4) {
-                    if attachmentsSupported { GroupFilePicker(files: $files) }
-                    if !expanded { mentionButton }
-                    TextField(
-                        targets?.isEmpty == false
-                            ? NSLocalizedString("发给选中的成员，群内可见", comment: "")
-                            : NSLocalizedString("发消息，或 @ 成员", comment: ""),
-                        text: $text, axis: .vertical
-                    )
-                    .focused($focused).lineLimit(1...(expanded ? 6 : 1)).autocorrectionDisabled()
-                    .padding(.horizontal, expanded ? 12 : 0)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .onTapGesture { focused = true }
-                    .accessibilityIdentifier("groupDraft")
-                    if !expanded { trailing }
-                }
-                if expanded {
-                    HStack(spacing: 0) {
-                        mentionButton
-                        options
-                        Spacer(minLength: 0)
-                        trailing
-                    }.transition(.opacity)
+                if !files.isEmpty { attachments.disabled(client.busy) }
+                if !selected.isEmpty { chips.disabled(client.busy) }
+                ComposerRows(expanded: expanded) {
+                    if client.attachmentsSupported {
+                        GroupFilePicker(files: $files).disabled(client.busy)
+                    } else if !expanded { mentionButton }
+                } field: {
+                    field
+                } tools: {
+                    mentionButton
+                    if query != nil || picking { candidates }
+                    else { options }
+                } trailing: {
+                    trailing
                 }
             }
             .padding(8)
             .modifier(ComposerSurface(focused: focused))
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: expanded)
         }
-        .disabled(busy)
         .padding(.horizontal, 16).padding(.vertical, 8)
         .frame(maxWidth: SidekickStyle.readingWidth).frame(maxWidth: .infinity)
         .background(SidekickStyle.paper)
-        .onChange(of: room.members) { selected = []; picking = false }
-        .onChange(of: files.map(\.id)) { requestID = UUID().uuidString }
-        .onChange(of: text) { requestID = UUID().uuidString }
+        .onChange(of: room.revision) {
+            if !client.busy && room.acknowledged(requestID) != nil { acknowledge() }
+        }
+        .onChange(of: files.map(\.id)) { _, ids in
+            media.retain(ids)
+            requestID = UUID().uuidString
+        }
+        .onChange(of: text) { old, next in
+            requestID = UUID().uuidString
+            guard focused, let targets else { return }
+            let tools = targets.isEmpty ? room.members : targets
+            for tool in tools {
+                reactions.controller(tool)?.onType(delta: next.count - old.count, text: next, cursor: cursor)
+            }
+        }
         .onChange(of: selected) { requestID = UUID().uuidString }
         .onChange(of: discuss) { requestID = UUID().uuidString }
-        .onChange(of: mentionTarget?.seq) { _, _ in
-            guard let tool = mentionTarget?.tool, room.members.contains(tool) else { return }
+        .onChange(of: mentionTarget?.seq) {
+            guard let tool = mentionTarget?.tool, room.members.contains(tool), !client.busy else { return }
             selected.insert(tool)
-            picking = true
+            focused = true
+        }
+    }
+
+    private var field: some View {
+        GroupDraftField(text: $text, cursor: $cursor, focused: $focused, names: names, enabled: !client.busy)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .overlay(alignment: .leading) {
+                if text.isEmpty {
+                    Text(targets?.isEmpty == false ? NSLocalizedString("发给选中的成员，群内可见", comment: "")
+                         : NSLocalizedString("发消息，或 @ 成员", comment: ""))
+                        .lineLimit(1).foregroundStyle(.secondary).allowsHitTesting(false)
+                }
+            }
+    }
+
+    private var attachments: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack {
+                ForEach(files) { file in
+                    HStack(spacing: 0) {
+                        Button { preview = file.url } label: {
+                            AttachmentLabel(name: file.name, size: file.size, thumbnail: nil)
+                                .frame(maxWidth: 168)
+                        }.buttonStyle(.plain)
+                        Button("移除", systemImage: "xmark.circle.fill") {
+                            files.removeAll { $0.id == file.id }
+                        }.labelStyle(.iconOnly).frame(width: 44, height: 44)
+                    }.padding(.leading, 6).background(.primary.opacity(0.05), in: .rect(cornerRadius: 12))
+                }
+            }
+        }.quickLookPreview($preview)
+    }
+
+    private var chips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack {
+                ForEach(selected.sorted(), id: \.self) { tool in
+                    Button { selected.remove(tool) } label: {
+                        Label("@" + (names[tool] ?? tool.capitalized), systemImage: "xmark.circle.fill")
+                            .font(.footnote.weight(.medium)).padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(SidekickStyle.prompt, in: Capsule())
+                            .foregroundStyle(room.members.contains(tool) ? SidekickStyle.accent : .red)
+                    }.frame(minHeight: 44)
+                }
+            }
         }
     }
 
     private var mentionButton: some View {
-        Button { picking.toggle() } label: {
+        Button { picking.toggle(); focused = true } label: {
             Image(systemName: "at").font(.system(size: 19, weight: .medium))
-                .foregroundStyle(picking || !selected.isEmpty ? SidekickStyle.accent : Color.secondary)
+                .foregroundStyle(picking || query != nil ? SidekickStyle.accent : Color.secondary)
                 .frame(width: 44, height: 44).contentShape(Rectangle())
-        }
-        .accessibilityLabel("选择发言成员")
+        }.accessibilityLabel("选择发言成员").disabled(client.busy)
     }
 
-    private var memberPicker: some View {
+    private var choices: [String] {
+        guard let query else { return room.members }
+        let phrase = text[query].dropFirst().lowercased()
+        return room.members.filter { tool in
+            tool.hasPrefix(phrase) || tags.tag(tool).dropFirst().lowercased().hasPrefix(phrase)
+        }
+    }
+
+    private var candidates: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                ForEach(room.members.filter { picking || selected.contains($0) }, id: \.self) { member in
-                    let active = selected.contains(member)
+                ForEach(choices, id: \.self) { tool in
                     Button {
-                        if !selected.insert(member).inserted { selected.remove(member) }
+                        if !selected.insert(tool).inserted { selected.remove(tool) }
+                        if let query {
+                            cursor = text[..<query.lowerBound].utf16.count
+                            text.removeSubrange(query)
+                        }
+                        picking = false
+                        focused = true
                     } label: {
                         HStack(spacing: 4) {
-                            if active { Image(systemName: picking ? "checkmark" : "xmark").font(.caption2.bold()) }
-                            GroupPortrait(store: avatars, room: room, tool: member, size: 21)
-                            let display = room.identity(avatars, member).name
-                            let toolName = member.capitalized
-                            Text(verbatim: display.caseInsensitiveCompare(toolName) == .orderedSame
-                                 ? "@\(toolName)" : "\(display) · @\(toolName)")
-                                .lineLimit(1)
+                            GroupPortrait(faces: faces, room: room, tool: tool, size: 22)
+                            Text(verbatim: names[tool] ?? tool.capitalized).lineLimit(1)
                         }
                         .font(.footnote.weight(.medium))
-                        .foregroundStyle(active ? SidekickStyle.accent : Color.primary)
-                        .padding(.horizontal, 11).frame(minHeight: 32)
-                        .background(active ? SidekickStyle.prompt : Color.clear, in: Capsule())
-                        .overlay(Capsule().strokeBorder(SidekickStyle.rule))
+                        .padding(.horizontal, 10).frame(minHeight: 32)
+                        .background(SidekickStyle.prompt, in: Capsule())
                         .frame(minHeight: 44).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(active ? .isSelected : [])
+                    }.buttonStyle(.plain)
                 }
-            }.padding(.horizontal, 6)
-        }
+            }
+        }.disabled(client.busy)
     }
 
     @ViewBuilder private var options: some View {
-        if targets == nil {
-            Text("请检查 @ 成员名称").font(.caption).foregroundStyle(.red)
-        } else if count == 1 {
-            HStack(spacing: 4) {
-                Image(systemName: "eye").font(.caption2)
-                Text("群内可见")
-            }
-            .font(.footnote.weight(.medium))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 10).frame(minHeight: 32)
-            .background(SidekickStyle.surface, in: Capsule())
-            .overlay(Capsule().strokeBorder(SidekickStyle.rule))
+        if targets == nil && !selected.isSubset(of: room.members) {
+            Text("请移除已离群的点名。").font(.caption).foregroundStyle(.red)
         } else {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     Toggle(isOn: $discuss) {
-                        HStack(spacing: 5) {
-                            Image(systemName: discuss ? "checkmark" : "bubble.left.and.bubble.right")
-                            Text("允许接话")
-                        }
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(discuss ? SidekickStyle.accent : Color.secondary)
-                        .padding(.horizontal, 10).frame(minHeight: 34)
-                        .background(discuss ? SidekickStyle.prompt : Color.clear, in: Capsule())
-                        .overlay(Capsule().strokeBorder(SidekickStyle.rule))
-                        .frame(minHeight: 44).contentShape(Rectangle())
-                    }.toggleStyle(.button).buttonStyle(.plain)
-                    Text(String(format: NSLocalizedString("最多 %lld 次调用", comment: ""), discuss ? count + 1 : count))
-                        .font(.caption.weight(.medium)).foregroundStyle(.primary.opacity(0.72))
+                        Label("允许接话", systemImage: discuss ? "checkmark" : "bubble.left.and.bubble.right")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(discuss ? SidekickStyle.accent : Color.secondary)
+                            .padding(.horizontal, 10).frame(minHeight: 34)
+                            .background(discuss ? SidekickStyle.prompt : Color.clear, in: Capsule())
+                            .overlay(Capsule().strokeBorder(SidekickStyle.rule))
+                            .frame(minHeight: 44).contentShape(Rectangle())
+                    }.toggleStyle(.button).buttonStyle(.plain).disabled(client.busy)
+                    if targets == nil { Text("请检查 @ 成员名称").font(.caption).foregroundStyle(.red) }
+                    else if targets?.isEmpty == false { Text("群内可见").font(.caption).foregroundStyle(.secondary) }
                 }
             }
         }
     }
 
     @ViewBuilder private var trailing: some View {
-        if busy {
+        if client.uploading {
+            Button("取消上传", systemImage: "xmark.circle") { submitting?.cancel() }
+                .labelStyle(.iconOnly).frame(width: 44, height: 44)
+        } else if client.busy {
             ProgressView().frame(width: 44, height: 44)
-        } else if running {
-            Button("停止讨论", systemImage: "stop.fill") {
-                let command: Fields = ["action": "stop", "group_id": room.id, "request_id": room.run]
-                Task { _ = await submit(command, []) }
-            }.labelStyle(.iconOnly).buttonStyle(MessageButtonStyle())
         } else {
-            ComposerSendButton(ready: targets != nil && trimmed.utf8.count <= 8192 && (!trimmed.isEmpty || !files.isEmpty) && (files.isEmpty || attachmentsSupported), action: send)
-                .accessibilityLabel("发送到群聊")
-                .accessibilityIdentifier("groupSend")
+            if running {
+                Button("停止讨论", systemImage: "stop.fill") {
+                    let command: Fields = ["action": "stop", "group_id": room.id, "request_id": room.run]
+                    Task { _ = await client.submit(space.link, command) }
+                }.labelStyle(.iconOnly).buttonStyle(MessageButtonStyle())
+            }
+            if !running || (client.interjectionsSupported && hasDraft) {
+                ComposerSendButton(ready: targets != nil && trimmed.utf8.count <= 8192 && hasDraft &&
+                                   (files.isEmpty || client.attachmentsSupported), action: send)
+                    .accessibilityLabel("发送到群聊")
+                    .accessibilityIdentifier("groupSend")
+            }
         }
     }
 }

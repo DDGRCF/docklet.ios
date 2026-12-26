@@ -1,23 +1,62 @@
 import Foundation
 
-/// 编号与既有头像档案兼容，完整画廊固定为四组各三款。
+/// 与 Android RoomModels 保持编号一致，36 是已退役的形象。
 public enum CabinCatalog {
-    public static let groups = [[4, 3, 5], [9, 14, 16], [36, 19, 20], [28, 31, 33]]
-    public static func valid(_ slot: Int) -> Bool {
-        PixelStack.characters.indices.contains(slot) || groups.contains { $0.contains(slot) }
-    }
-    // 扩展图集保留与 Kotlin 模型相同的编号和底色，不走旧角色表的末项兜底。
-    private static let extra: [Int: (name: String, background: UInt32)] = [
-        9: ("azure_dragon", 0xFFDCF4F5), 14: ("phoenix", 0xFFFFF0DF), 16: ("nine_tail_fox", 0xFFFCEEE8),
-        36: ("sprout", 0xFFDAF5EE), 19: ("cube_tv", 0xFFFCEEE6), 20: ("cube_knight", 0xFFE4EAF6),
-        28: ("head_kitty", 0xFFFCECF4), 31: ("head_frog", 0xFFE2F4DF), 33: ("head_dev", 0xFFE4EAF6),
+    public static let groups = (0..<4).map { Array(($0 * 9)..<($0 * 9 + 9)) }
+    private static let models: [(name: String, background: UInt32)] = [
+        ("dino", 0xFFDCF5E5),
+        ("dragon", 0xFFE0F3F7),
+        ("tiger", 0xFFFFF0DB),
+        ("lion", 0xFFFFF4D6),
+        ("robot", 0xFFDFE8FA),
+        ("cat", 0xFFFCE8F0),
+        ("dog", 0xFFF7EDE1),
+        ("bunny", 0xFFD5F2EC),
+        ("fox", 0xFFFDEADF),
+        ("azure_dragon", 0xFFDCF4F5),
+        ("ember_dragon", 0xFFFDE8DF),
+        ("frost_dragon", 0xFFE2F3FF),
+        ("storm_dragon", 0xFFEAE4FB),
+        ("koi_fish", 0xFFFFF0E8),
+        ("phoenix", 0xFFFFF0DF),
+        ("spirit_deer", 0xFFE5F4F8),
+        ("nine_tail_fox", 0xFFFCEEE8),
+        ("star_jellyfish", 0xFFE6ECFF),
+        ("cube_bot", 0xFFDFE8FA),
+        ("cube_tv", 0xFFFCEEE6),
+        ("cube_knight", 0xFFE4EAF6),
+        ("cube_astro", 0xFFE6ECFA),
+        ("cube_arcade", 0xFFECE4FC),
+        ("cube_cat", 0xFFF2E8FC),
+        ("cube_dino", 0xFFE0F4E4),
+        ("cube_owl", 0xFFF2EFE2),
+        ("cube_core", 0xFFE2E8FA),
+        ("head_bot", 0xFFDFE8FA),
+        ("head_kitty", 0xFFFCECF4),
+        ("head_tv", 0xFFE0F4F0),
+        ("head_shiba", 0xFFFBEEDB),
+        ("head_frog", 0xFFE2F4DF),
+        ("head_panda", 0xFFEEF2EE),
+        ("head_dev", 0xFFE4EAF6),
+        ("head_slime", 0xFFE6F2FF),
+        ("head_king", 0xFFEFE8FA),
     ]
-    public static func usesAtlas(_ slot: Int) -> Bool { extra[slot] != nil }
-    public static func name(_ slot: Int) -> String {
-        extra[slot]?.name ?? PixelStack.character(slot: slot).id
+
+    public static func valid(_ slot: Int) -> Bool { models.indices.contains(slot) }
+    public static func restored(_ slot: Int) -> Int? {
+        slot == 36 ? 18 : (valid(slot) ? slot : nil)
     }
-    public static func background(_ slot: Int) -> UInt32 {
-        extra[slot]?.background ?? PixelStack.character(slot: slot).bgArgb
+    public static func name(_ slot: Int) -> String { models[restored(slot) ?? 4].name }
+    public static func background(_ slot: Int) -> UInt32 { models[restored(slot) ?? 4].background }
+    public static func grounded(_ slot: Int) -> Bool {
+        ![1, 9, 10, 11, 12, 13, 14, 17, 21, 25, 26, 34, 35].contains(slot)
+    }
+
+    /// 折叠时仍展示本分组已选形象。
+    public static func visible(_ group: [Int], selected: Int, expanded: Bool) -> [Int] {
+        if expanded || group.count <= 3 { return group }
+        let row = Array(group.prefix(3))
+        return !group.contains(selected) || row.contains(selected) ? row : [row[0], row[1], selected]
     }
 }
 

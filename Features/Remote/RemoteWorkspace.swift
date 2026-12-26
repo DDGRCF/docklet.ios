@@ -1,12 +1,22 @@
 import Foundation
 import Observation
 import CryptoKit
+import BotMotion
 
 @Observable @MainActor
 final class RemoteWorkspace: Identifiable {
     let account: AccountModel
     let station: Station
     let avatars: AgentIdentities
+    private let downloads = VerifiedDownloads()
+    private let projectKey: String
+    var projects: SessionProjects {
+        didSet {
+            if projects != oldValue, let data = try? JSONEncoder().encode(projects) {
+                UserDefaults.standard.set(data, forKey: projectKey)
+            }
+        }
+    }
     private(set) var link: (any ChatChannel)?
     private var stopChannel: (() -> Void)?
     var tools: [String] = []
@@ -29,6 +39,8 @@ final class RemoteWorkspace: Identifiable {
     var page = ""
     var error: String?
     var busy = false
+    private(set) var disconnectRevision = 0
+    private var refreshing = false
     var chat: RemoteChat?
     let terminalTabs = TerminalTabs()
     private(set) var sideTerminal: RemoteChat?
@@ -54,12 +66,21 @@ final class RemoteWorkspace: Identifiable {
         self.account = account
         self.station = station
         avatars = AgentIdentities(stationId: station.id)
+        let identity = [account.address, account.session?.tokens.device_id ?? "", station.id].joined(separator: "\u{0}")
+        let key = "projects." + Data(SHA256.hash(data: Data(identity.utf8))).base64EncodedString()
+        projectKey = key
+        projects = UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode(SessionProjects.self, from: $0) } ?? SessionProjects()
     }
 
     #if DEBUG
     func useFixture(_ fixture: any ChatChannel) {
         link = fixture
         capabilities = ["desktop_preview_v5"]
+        if ProcessInfo.processInfo.arguments.contains("-test-groups") { capabilities.append("agent_group_v1") }
+        if ProcessInfo.processInfo.arguments.contains("-test-desktop-sessions") {
+            capabilities += ["desktop_sessions_v1", "native_pty_v1", "pi_terminal_return_v1"]
+        }
+        if ProcessInfo.processInfo.arguments.contains("-test-queue") { capabilities.append("input_delivery_v1") }
         if ProcessInfo.processInfo.arguments.contains("-test-terminal") {
             capabilities.append("native_pty_v1")
             folders = ["/workspace/Docklet"]
@@ -71,7 +92,7 @@ final class RemoteWorkspace: Identifiable {
         let channel = try BridgeLink(device: device, id: station.id, pin: pin, psk: secret)
         do {
             let hello = try await channel.start()
-            guard !closing else { throw CancellationError() }
+            guard !closing, !Task.isCancelled else { throw CancellationError() }
             if secret != nil { try account.remember(station, key: pin, for: device) }
             tools = hello.rows("tools").filter { $0.flag("installed") }.map { $0.string("name") }
             quotas.removeAll()
@@ -83,6 +104,8 @@ final class RemoteWorkspace: Identifiable {
             channel.disconnected = { [weak self, weak channel] in
                 guard let self, self.link === channel else { return }
                 self.link = nil
+                self.generation += 1
+                self.disconnectRevision += 1
                 self.terminalTabs.close(except: self.sideTerminal ?? self.chat)
                 self.chat?.disconnect()
                 self.sideTerminal?.disconnect()
@@ -95,7 +118,7 @@ final class RemoteWorkspace: Identifiable {
     }
 
     func reconnect() async {
-        guard !busy, link == nil else { return }
+        guard !closing, !busy, link == nil else { return }
         busy = true
         defer { busy = false }
         do {
@@ -104,6 +127,7 @@ final class RemoteWorkspace: Identifiable {
             try await open(device: device, pin: pin, secret: nil)
             error = nil
             if let chat, let link {
+                chat.deliverySupported = capabilities.contains("input_delivery_v1")
                 await chat.load(link)
                 if self.link === link { await sideTerminal?.load(link) }
             }
@@ -113,37 +137,49 @@ final class RemoteWorkspace: Identifiable {
 
     func close() {
         closing = true
+        generation += 1
         terminalTabs.close()
         sideTerminal = nil
         if chat?.pty == nil { chat?.leave() }
+        link = nil
         stopChannel?()
         chat = nil
         drafts.removeAll()
+        downloads.clear()
     }
 
-    func refresh(more: Bool = false) async {
-        guard let link else { return }
+    func refresh(more: Bool = false, quietly: Bool = false) async {
+        guard let link, !quietly || !refreshing else { return }
+        refreshing = true
         generation += 1
         let current = generation
+        defer { if current == generation || link !== self.link { refreshing = false } }
         let historyMode = scope != 0
-        error = nil
+        if !quietly { error = nil }
         do {
             if historyMode {
                 let result = try await link.call("list_history", ["limit": 50, "page_token": more ? page : ""], "history")
-                guard current == generation else { return }
+                guard current == generation, self.link === link, !Task.isCancelled else { return }
                 let entries = result.rows("entries").map { RemoteEntry($0, history: true) }
                 var seen = Set<String>()
                 history = ((more ? history : []) + entries).filter { !$0.conversation.isEmpty && seen.insert($0.id).inserted }
                 page = result.string("next_page_token")
             } else {
                 let result = try await link.call("list_sessions", [:], "sessions")
-                guard current == generation else { return }
+                guard current == generation, self.link === link, !Task.isCancelled else { return }
                 for (tool, quota) in result.object("tool_quotas") {
                     if let value = quota as? Fields { rememberQuota(value, tool: tool) }
                 }
                 live = result.rows("sessions").map { RemoteEntry($0) }.filter { !$0.sessionID.isEmpty }
+                var updated = projects
+                for entry in live {
+                    updated.bind(entry)
+                    avatars.promote(tool: entry.tool, conversation: entry.conversation, sid: entry.sessionID, instance: entry.instance)
+                }
+                if projects != updated { projects = updated }
             }
-        } catch { if current == generation { self.error = error.localizedDescription } }
+            error = nil
+        } catch { if !quietly && current == generation && !Task.isCancelled { self.error = error.localizedDescription } }
     }
 
     func select(_ item: RemoteEntry?) {
@@ -160,14 +196,28 @@ final class RemoteWorkspace: Identifiable {
             chat = terminalTabs.open(item, link: link)
             return
         }
-        let next = RemoteChat(entry: item, link: link)
+        let next = RemoteChat(entry: item, link: link, downloads: downloads)
+        next.deliverySupported = capabilities.contains("input_delivery_v1")
         if let library = account.library {
             next.saveDownload = { [station] item in try library.saveDownload(item, station: station.id) }
         }
-        if !item.sessionID.isEmpty && !item.terminal && account.session != nil {
-            let alerts = SessionAlerts(tool: item.tool, stationId: station.id,
-                                       convId: item.conversation, sid: item.sessionID)
-            next.stateChanged = { alerts.refresh($0) }
+        if !item.sessionID.isEmpty && !item.terminal {
+            let alerts = account.session == nil ? nil : SessionAlerts(
+                tool: item.tool, stationId: station.id, convId: item.conversation, sid: item.sessionID)
+            // 同轮只记最后一次有效操作。断开、任务失败和切换对话都不结算。
+            var habit: (conversation: String, action: String)?
+            next.toolSucceeded = { [weak next] action in
+                guard let next, AvatarHabit(tool: action) != nil else { return }
+                habit = (next.conversation, action)
+            }
+            next.stateChanged = { [weak self] chat in
+                alerts?.refresh(chat)
+                guard let self, self.chat === chat, chat.canWrite, !chat.taskFailed,
+                      let event = habit, event.conversation == chat.conversation else { habit = nil; return }
+                guard !chat.running, !chat.inputBlocked else { return }
+                self.avatars.learn(self.avatarKey(item), tool: item.tool, action: event.action)
+                habit = nil
+            }
         }
         if !item.sessionID.isEmpty {
             next.sessionUpdated = { [weak self, weak next] row in
@@ -178,7 +228,11 @@ final class RemoteWorkspace: Identifiable {
             next.conversationChanged = { [weak self, weak next] id in
                 guard let self, let next, self.chat === next,
                       let index = self.live.firstIndex(where: { $0.id == item.id }) else { return }
+                let initial = self.live[index].conversation
+                self.avatars.promote(tool: item.tool, conversation: id, sid: item.sessionID, instance: item.instance,
+                                     observed: initial.isEmpty || initial.hasPrefix("_pending_"))
                 self.live[index].conversation = id
+                self.projects.bind(self.live[index])
             }
         }
         if !item.sessionID.isEmpty, !item.terminal, let library = account.library {
@@ -191,7 +245,7 @@ final class RemoteWorkspace: Identifiable {
     }
 
     func start(tool: String, cwd: String, resume: String = "", fork: Bool = false,
-               terminal: Bool = false, beside: RemoteChat? = nil) async throws {
+               terminal: Bool = false, beside: RemoteChat? = nil, avatar: AgentIdentity? = nil) async throws {
         guard let link else { throw LinkError.offline }
         let original = chat
         let originalSide = sideTerminal
@@ -204,10 +258,16 @@ final class RemoteWorkspace: Identifiable {
         }
         let reply = try await link.call("start_session", fields, "session_started")
         guard self.link === link else { throw LinkError.offline }
+        let started = RemoteEntry(reply.object("session"))
+        if let avatar, !started.sessionID.isEmpty, !started.terminal, started.tool == avatar.tool, resume.isEmpty, !fork {
+            let key = AgentIdentities.key(tool: started.tool, conversation: started.conversation, sid: started.sessionID)
+            avatars.save(key, avatar)
+            avatars.trackStart(tool: started.tool, sid: started.sessionID, instance: started.instance)
+        }
         // A late start reply must not take focus from a different tab.
-        if terminal && (chat !== original || sideTerminal !== originalSide) {
-            let row = RemoteEntry(reply.object("session"))
-            guard row.terminal, !row.sessionID.isEmpty else { throw LinkError.invalid }
+        if chat !== original || sideTerminal !== originalSide {
+            let row = started
+            guard !row.sessionID.isEmpty else { throw LinkError.invalid }
             live = [row] + live.filter { $0.id != row.id }
             return
         }
@@ -239,7 +299,7 @@ final class RemoteWorkspace: Identifiable {
     }
 
     func switchMode(_ source: RemoteChat) async throws {
-        guard let link, chat === source, source.canWrite, !source.running else { throw LinkError.invalid }
+        guard let link, chat === source, !source.entry.isDesktop, source.canWrite, !source.running, source.requests.isEmpty else { throw LinkError.invalid }
         let row: Fields
         if source.entry.terminal {
             let native = ["source_terminal_id": source.entry.sessionID]
@@ -258,8 +318,13 @@ final class RemoteWorkspace: Identifiable {
     }
 
     func activate(_ session: Fields) throws {
-        let row = RemoteEntry(session)
+        try activate(RemoteEntry(session))
+    }
+
+    func activate(_ row: RemoteEntry) throws {
         guard !row.sessionID.isEmpty else { throw LinkError.invalid }
+        generation += 1
+        refreshing = false
         scope = 0
         live = [row] + live.filter { $0.id != row.id }
         select(row)
@@ -293,13 +358,77 @@ final class RemoteWorkspace: Identifiable {
     }
 
     func avatarKey(_ item: RemoteEntry) -> String {
-        let conv = conversationID(item)
-        return conv.isEmpty ? item.sessionID : conv
+        AgentIdentities.key(tool: item.tool, conversation: conversationID(item), sid: item.sessionID)
     }
 
     func storageKey(_ item: RemoteEntry, forCopy: Bool = false) -> String {
         let id = forCopy ? item.copyID(conversation: conversationID(item)) : item.id
         let identity = [account.address, account.session?.tokens.device_id ?? "", station.id, id]
         return Data(SHA256.hash(data: Data(identity.joined(separator: "\u{0}").utf8))).base64EncodedString()
+    }
+}
+
+extension RemoteWorkspace {
+    func quota(tool: String) -> Fields { quotas[tool.lowercased()] ?? [:] }
+
+    func refreshQuotas() async throws {
+        guard let link else { throw LinkError.offline }
+        let snapshot = try await link.call("list_sessions", [:], "sessions")
+        guard self.link === link else { throw LinkError.offline }
+        for (tool, value) in snapshot.object("tool_quotas") {
+            if let quota = value as? Fields { rememberQuota(quota, tool: tool) }
+        }
+    }
+
+    func stop(_ entry: RemoteEntry) async {
+        guard let link, !entry.sessionID.isEmpty else { return }
+        let current = live.first { $0.id == entry.id } ?? (chat?.entry.id == entry.id ? chat?.entry : nil)
+        guard let current, current.instance == entry.instance, current.tool == entry.tool else { return }
+        do {
+            _ = try await link.call("stop_session", ["session_id": entry.sessionID])
+            guard self.link === link else { return }
+            if chat?.entry.id == entry.id { chat?.finish() }
+            if sideTerminal?.entry.id == entry.id { showTerminal(nil) }
+            if let tab = terminalTabs.opened.first(where: { $0.entry.id == entry.id }) { tab.finish() }
+            live.removeAll { $0.id == entry.id }
+        } catch {
+            guard self.link === link else { return }
+            self.error = error.localizedDescription
+            if chat?.entry.id == entry.id { chat?.error = error.localizedDescription }
+        }
+    }
+
+    func linkGroup(id: String, name: String, members: [(tool: String, conversation: String, sid: String)]) {
+        projects.linkGroup(id: id, name: name, members: members)
+    }
+
+    /// 群首轮可能在用户返回列表后才分配实例。此处只读快照，不重发讨论。
+    func syncGroupLinks() async {
+        guard let link, capabilities.contains("agent_group_v1") else { return }
+        let members = AgentIdentities(stationId: station.id, groupMembers: true)
+        for delay in [0, 2, 4, 8, 16, 30, 30] {
+            do {
+                if delay > 0 { try await Task.sleep(for: .seconds(delay)) }
+                guard self.link === link, !Task.isCancelled else { return }
+                let response = try await link.call("agent_group", ["action": "list"], "agent_group_resp")
+                guard self.link === link, !Task.isCancelled else { return }
+                var pending = false, changed = false
+                for fields in response.rows("groups") {
+                    let room = AgentRoom(fields: fields)
+                    let profiles = room.profiles
+                    let linked = profiles.values.filter(\.bound)
+                    linkGroup(id: room.id, name: room.name, members: linked.map { ($0.tool, $0.conversation, $0.sessionID) })
+                    for p in linked {
+                        avatars.bindGroup(members, memberKey: room.avatarKey(p.tool), tool: p.tool,
+                                          conversation: p.conversation, sid: p.sessionID, automatic: p.automatic)
+                        if !live.contains(where: { $0.tool == p.tool && $0.sessionID == p.sessionID && $0.conversation == p.conversation }),
+                           response.rows("sessions").compactMap(GroupSession.init).contains(where: p.matches) { changed = true }
+                    }
+                    if !room.run.isEmpty && linked.count < room.members.count { pending = true }
+                }
+                if changed && scope == 0 { await refresh() }
+                if !pending || !response.flag("auto_sessions_supported") { return }
+            } catch { return }
+        }
     }
 }

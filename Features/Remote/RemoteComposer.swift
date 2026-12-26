@@ -25,17 +25,21 @@ struct TranscriptHeader: View {
 struct StreamingReply: View {
     let chat: RemoteChat
     var avatar: AgentIdentity? = nil
+    var phase: String = "working"
+    var controller: AgentAvatarController? = nil
 
     var body: some View {
         let value = chat.timeline.streaming
-        if chat.running && !chat.closed {
+        if chat.connected && chat.running && !chat.closed {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    AgentIconOrAvatar(tool: chat.entry.tool, identity: avatar, iconSize: 22, avatarSize: 24, phase: "working")
+                    AgentIconOrAvatar(tool: chat.entry.tool, identity: avatar, iconSize: 24, avatarSize: 26,
+                                      phase: phase, controller: controller, mirror: true)
                     Text(verbatim: avatar?.name ?? (chat.options.modelID.isEmpty ? chat.entry.tool : chat.options.modelTitle))
                         .font(.subheadline.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
                     ProgressView().controlSize(.small)
                     Text(value.string("status").isEmpty ? NSLocalizedString("处理中", comment: "") : value.string("status"))
+                        .lineLimit(2).truncationMode(.tail)
                 }.font(.footnote).foregroundStyle(.secondary)
                 if value.flag("active") {
                     if !value.string("thinking").isEmpty {
@@ -66,7 +70,7 @@ struct ChatMenu: View {
                     .accessibilityIdentifier("openDesktop")
             }
             if chat.canWrite {
-                if !chat.entry.terminal {
+                if !chat.entry.terminal && !chat.entry.isDesktop {
                     if width == .regular && space.supportsPTY {
                         Menu("并排终端", systemImage: "rectangle.split.2x1") {
                             Button("新建独立 Shell", systemImage: "plus") {
@@ -81,10 +85,10 @@ struct ChatMenu: View {
                     Button("交接会话", systemImage: "arrow.right.arrow.left") { chat.panel = .handover }
                     Button("压缩上下文", systemImage: "arrow.down.right.and.arrow.up.left") { chat.panel = .compact }
                 }
-                if (!chat.entry.terminal && space.capabilities.contains("native_pty_v1")) ||
-                    (chat.entry.terminal && chat.entry.tool == "pi" && space.capabilities.contains("pi_terminal_return_v1")) {
+                if supportsModeSwitch {
                     Button(chat.entry.terminal ? NSLocalizedString("切回对话", comment: "") : NSLocalizedString("切到终端", comment: ""), systemImage: "terminal") { switching = true }
                         .disabled(chat.busy || chat.running || !chat.requests.isEmpty)
+                        .accessibilityIdentifier("switchSessionMode")
                 }
                 Button("工作区改动", systemImage: "point.3.connected.trianglepath.dotted") { chat.panel = .context }
             }
@@ -104,7 +108,7 @@ struct ChatMenu: View {
                     } catch { confirmation = error.localizedDescription }
                 }
             }
-            if !chat.conversation.isEmpty {
+            if !chat.conversation.isEmpty && !chat.entry.isDesktop {
                 Button("复制对话 ID", systemImage: "doc.on.doc") { UIPasteboard.general.string = chat.conversation }
                 Button("关联会话", systemImage: "list.bullet.indent") { chat.panel = .related }
                     .disabled(!chat.connected)
@@ -112,7 +116,7 @@ struct ChatMenu: View {
                     Button("新建分支", systemImage: "arrow.triangle.branch") {
                         chat.perform { try await space.start(tool: chat.entry.tool, cwd: chat.entry.cwd,
                                                              resume: chat.conversation, fork: true) }
-                    }.disabled(space.link == nil || chat.busy)
+                    }.disabled(space.link == nil || chat.busy || chat.running || !chat.requests.isEmpty)
                 }
             }
             if chat.canWrite {
@@ -121,7 +125,10 @@ struct ChatMenu: View {
                         chat.perform { _ = try await chat.link.call("interrupt_turn", chat.base) }
                     }
                 }
-                Button("结束会话", systemImage: "stop.circle", role: .destructive) { stopping = true }
+                Button(stopLabel, systemImage: chat.entry.isDesktop ? "xmark.circle" : "stop.circle",
+                       role: .destructive) { stopping = true }
+                    .disabled(chat.busy)
+                    .accessibilityIdentifier(chat.entry.isDesktop ? "detachDesktop" : "stopSession")
             }
         }
         .accessibilityIdentifier("chatMenu")
@@ -133,20 +140,34 @@ struct ChatMenu: View {
         .confirmationDialog("切换会重启工作站上的工具进程，继续吗？", isPresented: $switching, titleVisibility: .visible) {
             Button("确认切换") { chat.perform { try await space.switchMode(chat) } }
         }
-        .confirmationDialog("结束工作站上的会话？", isPresented: $stopping, titleVisibility: .visible) {
-            Button("结束会话", role: .destructive) {
-                chat.perform {
-                    _ = try await chat.link.call("stop_session", chat.base)
-                    chat.finish()
-                }
+        .confirmationDialog(stopQuestion, isPresented: $stopping, titleVisibility: .visible) {
+            Button(stopLabel, role: .destructive) {
+                chat.perform { await space.stop(chat.entry) }
             }
+            .accessibilityIdentifier(chat.entry.isDesktop ? "confirmDetachDesktop" : "confirmStopSession")
         }
+    }
+
+    private var supportsModeSwitch: Bool {
+        guard !chat.entry.isDesktop else { return false }
+        if chat.entry.terminal {
+            return chat.entry.tool.lowercased() == "pi" && space.capabilities.contains("pi_terminal_return_v1")
+        }
+        return space.supportsPTY
+    }
+
+    private var stopLabel: String {
+        chat.entry.isDesktop ? NSLocalizedString("解除接管", comment: "") : NSLocalizedString("结束会话", comment: "")
+    }
+
+    private var stopQuestion: String {
+        chat.entry.isDesktop ? NSLocalizedString("解除桌面接管？电脑上的原终端将继续运行。", comment: "")
+            : NSLocalizedString("结束工作站上的会话？", comment: "")
     }
 }
 
 struct RemoteComposer: View {
     @Bindable var chat: RemoteChat
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let space: RemoteWorkspace
     let editing: FocusState<Bool>.Binding
     var avatarController: AgentAvatarController? = nil
@@ -176,28 +197,14 @@ struct RemoteComposer: View {
                 HStack {
                     Text(error).font(.footnote).foregroundStyle(.red)
                     Spacer()
-                    Button("关闭", systemImage: "xmark") { chat.error = nil }.labelStyle(.iconOnly)
-                        .buttonStyle(MessageButtonStyle(size: 13))
+                    if chat.connected {
+                        Button("关闭", systemImage: "xmark") { chat.error = nil }.labelStyle(.iconOnly)
+                            .buttonStyle(MessageButtonStyle(size: 13))
+                    }
                 }
             }
-            if space.link == nil {
-                Button("已断开 · 重新连接") { Task { await space.reconnect() } }.disabled(space.busy)
-                if let error = space.error, error != LinkError.offline.localizedDescription {
-                    Text(error).font(.footnote)
-                }
-            } else if chat.closed {
-                Text("会话已结束").foregroundStyle(.secondary)
-            } else if !chat.connected {
-                if chat.error == nil { ProgressView() }
-                else { Button("重试订阅") { Task { await chat.load(chat.link) } } }
-            } else if chat.entry.sessionID.isEmpty {
-                if chat.entry.relation == 1 || (!chat.entry.resumable && chat.entry.liveID.isEmpty) {
-                    Text(chat.entry.relation == 1 ? NSLocalizedString("子任务 · 只读", comment: "") : NSLocalizedString("历史记录 · 只读", comment: "")).foregroundStyle(.secondary)
-                } else {
-                    Button("继续这段对话", systemImage: "arrow.turn.up.right") {
-                        chat.perform { try await space.resume(chat.entry) }
-                    }.disabled(chat.busy)
-                }
+            if !chat.canWrite || space.link == nil {
+                status
             } else {
                 if let request = chat.requests.first, request.number("kind") != 1 {
                     Button { chat.panel = .request } label: {
@@ -222,11 +229,16 @@ struct RemoteComposer: View {
                     HStack {
                         Button { jump(quote.id) } label: {
                             Label(quote.preview, systemImage: "quote.opening").font(.subheadline).lineLimit(2)
-                                .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         }
+                        .accessibilityIdentifier("jumpToQuote")
                         Button("取消引用", systemImage: "xmark") { chat.quote = nil }.labelStyle(.iconOnly)
                             .buttonStyle(MessageButtonStyle(size: 13))
-                    }.padding(.leading, 10)
+                            .accessibilityIdentifier("removeQuote")
+                    }
+                    .padding(.leading, 12)
+                    .background(SidekickStyle.accent.opacity(0.06), in: .rect(cornerRadius: 14))
                 }
                 if chat.entry.terminal || chat.dialog.flag("open") { keys }
                 if !chat.entry.terminal, editing.wrappedValue, let token = ComposerToken(chat.draft) {
@@ -235,6 +247,13 @@ struct RemoteComposer: View {
                 if let request = chat.requests.first, request.number("kind") == 1 {
                     InlineApproval(chat: chat, item: request)
                         .id(request.string("request_id"))
+                }
+                if chat.queuedCount > 0 {
+                    Label(String(format: NSLocalizedString("排队中 · %1$@ 条消息", comment: ""), String(chat.queuedCount)),
+                          systemImage: "clock")
+                        .font(.footnote.weight(.medium)).foregroundStyle(SidekickStyle.accent)
+                        .padding(.horizontal, 12)
+                        .accessibilityIdentifier("queuedInput")
                 }
                 input
             }
@@ -269,6 +288,49 @@ struct RemoteComposer: View {
             if !active { selection = nil }
         }
         .quickLookPreview(Binding(get: { chat.preview }, set: { if $0 == nil { chat.clearPreview() } }))
+    }
+
+    private var status: some View {
+        VStack(spacing: 6) {
+            if chat.closed {
+                Label("会话已结束", systemImage: "stop.circle")
+                    .foregroundStyle(.secondary)
+            } else if space.link == nil {
+                HStack(spacing: 10) {
+                    if space.busy {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "wifi.slash").foregroundStyle(.secondary)
+                    }
+                    Text("连接已断开").foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Button("重新连接", systemImage: "arrow.clockwise") { Task { await space.reconnect() } }
+                        .disabled(space.busy).buttonStyle(.bordered)
+                        .accessibilityIdentifier("reconnectChat")
+                }
+                if let error = space.error, error != LinkError.offline.localizedDescription {
+                    Text(error).font(.footnote).foregroundStyle(.secondary)
+                }
+            } else if !chat.connected {
+                if chat.error == nil {
+                    ProgressView()
+                } else {
+                    Button("重试订阅", systemImage: "arrow.clockwise") { Task { await chat.load(chat.link) } }
+                        .buttonStyle(.bordered)
+                }
+            } else if chat.entry.relation == 1 || (!chat.entry.resumable && chat.entry.liveID.isEmpty) {
+                let label = chat.entry.relation == 1 ? NSLocalizedString("子任务 · 只读", comment: "")
+                    : NSLocalizedString("历史记录 · 只读", comment: "")
+                Label(label, systemImage: "eye").foregroundStyle(.secondary)
+            } else {
+                Button("继续这段对话", systemImage: "arrow.turn.up.right") {
+                    chat.perform { try await space.resume(chat.entry) }
+                }.disabled(chat.busy).buttonStyle(.borderedProminent)
+            }
+        }
+        .font(.subheadline.weight(.medium))
+        .controlSize(.large)
+        .frame(maxWidth: .infinity, minHeight: 48)
     }
 
     @ViewBuilder private var transferProgress: some View {
@@ -334,52 +396,48 @@ struct RemoteComposer: View {
     private var input: some View {
         let expanded = editing.wrappedValue || !chat.draft.isEmpty || chat.quote != nil ||
             selection != nil || chat.progress?.uploading == true
-        return VStack(alignment: .leading, spacing: 0) {
-            // Keep the same field mounted while the controls move, preserving focus and IME composition.
-            HStack(spacing: 4) {
-                if !expanded { attachmentMenu }
-                TextField(chat.entry.terminal ? NSLocalizedString("输入终端指令", comment: "") : NSLocalizedString("发消息，或用 @ 引用文件", comment: ""), text: $chat.draft, axis: .vertical)
-                    .textInputAutocapitalization(chat.entry.terminal ? .never : .sentences)
-                    .focused(editing).lineLimit(1...(expanded ? 6 : 1)).autocorrectionDisabled()
-                    .accessibilityIdentifier("remoteDraft")
-                    .padding(.horizontal, expanded ? 12 : 0)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .onTapGesture { editing.wrappedValue = true }
-                    .onChange(of: chat.draft) { oldValue, newValue in
-                        avatarController?.onType(delta: newValue.count - oldValue.count, text: newValue, cursor: newValue.count)
-                    }
-                if !expanded { sendButton }
-            }
-            if expanded {
-                HStack(spacing: 0) {
-                    attachmentMenu
-                    if chat.entry.terminal {
-                        Text("终端").font(.footnote).foregroundStyle(.secondary)
-                    } else if !chat.config.isEmpty {
-                        modelButton
-                        Button { chat.panel = .config } label: {
-                            HStack(spacing: 5) {
-                                Text(verbatim: chat.options.modelTitle)
-                                    .font(.footnote.weight(.semibold)).lineLimit(1).truncationMode(.middle)
-                                let level = chat.config.string("thinking_level")
-                                if !level.isEmpty {
-                                    Text(verbatim: ReasoningScale.label(level))
-                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                }
-                                Image(systemName: "chevron.down").font(.caption2.weight(.bold))
-                            }.frame(minHeight: 44).contentShape(Rectangle())
-                        }.buttonStyle(.plain).accessibilityHidden(true)
-                    }
-                    Spacer(minLength: 0)
-                    sendButton
+        return ComposerRows(expanded: expanded) {
+            attachmentMenu
+        } field: {
+            TextField(chat.entry.terminal ? NSLocalizedString("输入终端指令", comment: "") :
+                        NSLocalizedString("发消息，或用 @ 引用文件", comment: ""), text: $chat.draft, axis: .vertical)
+                .textInputAutocapitalization(chat.entry.terminal ? .never : .sentences)
+                .focused(editing).lineLimit(1...(expanded ? 6 : 1)).autocorrectionDisabled()
+                .accessibilityIdentifier("remoteDraft")
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture { editing.wrappedValue = true }
+                .onChange(of: chat.draft) { oldValue, newValue in
+                    guard !chat.entry.terminal, editing.wrappedValue else { return }
+                    avatarController?.onType(delta: newValue.count - oldValue.count, text: newValue, cursor: newValue.count)
                 }
-                .transition(.opacity)
+        } tools: {
+            if chat.entry.terminal {
+                Text("终端").font(.footnote).foregroundStyle(.secondary)
+            } else if !chat.config.isEmpty {
+                modelButton
+                modelLabel
             }
+        } trailing: {
+            sendButton
         }
         .padding(8)
         .modifier(ComposerSurface(focused: editing.wrappedValue))
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: expanded)
+    }
+
+    private var modelLabel: some View {
+        Button { chat.panel = .config } label: {
+            HStack(spacing: 5) {
+                Text(verbatim: chat.options.modelTitle)
+                    .font(.footnote.weight(.semibold)).lineLimit(1).truncationMode(.middle)
+                let level = chat.config.string("thinking_level")
+                if !level.isEmpty {
+                    Text(verbatim: ReasoningScale.label(level))
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Image(systemName: "chevron.down").font(.caption2.weight(.bold))
+            }.frame(minHeight: 44).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityHidden(true)
     }
 
     private var attachmentMenu: some View {
@@ -397,19 +455,39 @@ struct RemoteComposer: View {
     }
 
     @ViewBuilder private var sendButton: some View {
+        let ready = !chat.inputBlocked && !chat.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let running = chat.running && !chat.entry.terminal
         if chat.busy {
             ProgressView().frame(width: 44, height: 44)
-        } else if chat.running && !chat.entry.terminal && chat.draft.isEmpty {
-            Button("停止生成", systemImage: "stop.fill") {
-                chat.perform { _ = try await chat.link.call("interrupt_turn", chat.base) }
-            }.labelStyle(.iconOnly).buttonStyle(MessageButtonStyle())
         } else {
-            let ready = !chat.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ComposerSendButton(ready: ready) {
-                avatarController?.onSend()
-                chat.send()
-            }.accessibilityIdentifier("remoteSend")
+            HStack(spacing: 0) {
+                if running {
+                    Button("停止生成", systemImage: "stop.fill") {
+                        chat.perform { _ = try await chat.link.call("interrupt_turn", chat.base) }
+                    }
+                    .labelStyle(.iconOnly).buttonStyle(MessageButtonStyle())
+                    .accessibilityIdentifier("remoteStop")
+                }
+                if ready && chat.canQueue {
+                    QueueSendButton(steer: chat.config.flag("supports_steer"), send: send)
+                        .accessibilityIdentifier("remoteSend")
+                } else if ready || !running {
+                    ComposerSendButton(ready: ready) { send(false) }
+                        .accessibilityIdentifier("remoteSend")
+                }
+            }
+            .fixedSize().layoutPriority(1)
         }
+    }
+
+    private func send(_ queue: Bool) {
+        guard chat.canWrite, !chat.inputBlocked, !chat.busy, !queue || chat.canQueue,
+              !chat.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if !chat.entry.terminal {
+            editing.wrappedValue = false
+            avatarController?.onSend(text: chat.entry.backend == 3 ? chat.draft : "", after: chat.timeline.messages.last?.id)
+        }
+        chat.send(queue: queue)
     }
 
     private var keys: some View {

@@ -63,6 +63,7 @@ struct StationsView: View {
             ToolbarItem(placement: .primaryAction) {
                 Menu("账号", systemImage: "person.crop.circle") {
                     NavigationLink { AlertPreferences() } label: { Label("任务提醒", systemImage: "bell.badge") }
+                    NavigationLink { AvatarModelSettings() } label: { Label("avatar.model", systemImage: "cpu") }
                     AppearancePicker().pickerStyle(.menu)
                     Divider()
                     Button("退出登录", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {

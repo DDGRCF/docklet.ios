@@ -79,6 +79,7 @@ extension MediaCache {
         try check()
         if !reload, let cached = payloads.object(forKey: id as NSString), cached.data.count <= limit,
            expected.isEmpty || cached.hash == expected { return cached }
+        if !reload, let cached = downloads?.lookup(id, hash: expected, limit: limit) { return cached }
         reading.insert(id)
         defer { reading.remove(id) }
         var bytes = Data()
@@ -110,6 +111,7 @@ extension MediaCache {
         }
         guard bytes.count == total, Data(SHA256.hash(data: bytes)) == hash else { throw LinkError.invalid }
         let original = MediaPayload(bytes, hash: hash, mime: mime)
+        downloads?.store(original, id: id)
         if bytes.count <= 6 * 1024 * 1024 { payloads.setObject(original, forKey: id as NSString, cost: bytes.count) }
         return original
     }

@@ -1,0 +1,42 @@
+#!/bin/bash
+# 与 Android 共用固定版本及 SHA-256。只在打包时构建 CPU 引擎，不下载模型。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+case "$1" in
+    ipa) sdk=iphoneos ;;
+    iPhone|iPad) sdk=iphonesimulator ;;
+    *) exit 2 ;;
+esac
+version=b13718
+work="$PWD/build/decision"
+out="$work/$sdk"
+mkdir -p "$work" Generated
+archive="$work/llama-$version.tar.gz"
+if [[ ! -f "$archive" ]]; then
+    if [[ -f "../android/build/decision/llama-$version.tar.gz" ]]; then
+        cp "../android/build/decision/llama-$version.tar.gz" "$archive.part"
+    else
+        curl -fsSL --retry 1 --connect-timeout 10 --max-time 60 \
+            "https://codeload.github.com/ggml-org/llama.cpp/tar.gz/refs/tags/$version" -o "$archive.part"
+    fi
+    mv "$archive.part" "$archive"
+fi
+echo "d1d8bf866093d62578e051050ffcdfce8c35a090a8c70756532774cf50176cb0  $archive" | shasum -a 256 -c -
+tar xf "$archive" -C "$work"
+src="$work/llama.cpp-$version"
+cmp "$src/LICENSE" Resources/llama.cpp.txt
+cmake -S AvatarDecision -B "$out" -DLLAMA_SOURCE="$src" -DCMAKE_SYSTEM_NAME=iOS \
+    -DCMAKE_OSX_SYSROOT="$(xcrun --sdk "$sdk" --show-sdk-path)" -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+    -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_BUILD_TYPE=Release
+cmake --build "$out" --target decision --parallel 3
+libtool -static -o Generated/libdocklet_decision.a "$out/libdecision.a" \
+    "$out/llama/src/libllama.a" "$out"/llama/ggml/src/libggml*.a
+cp AvatarDecision/decision.h Generated/decision.h
+cat >> Generated/module.modulemap <<'MODULE'
+
+module AvatarDecision {
+    header "decision.h"
+    link "docklet_decision"
+    export *
+}
+MODULE

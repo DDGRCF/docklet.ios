@@ -209,6 +209,62 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testApprovalDoesNotSendOrEraseTheDraft() {
+        let app = chineseApp()
+        app.launchArguments += ["-test-remote-chat", "-test-terminal"]
+        app.launch()
+        let row = app.descendants(matching: .any)["open-live/fixture"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 15))
+        row.tap()
+        let deny = app.buttons["approval-deny"].firstMatch
+        let input = app.descendants(matching: .any)["remoteDraft"].firstMatch
+        let send = app.buttons["remoteSend"].firstMatch
+        XCTAssertTrue(deny.waitForExistence(timeout: 12))
+        input.tap()
+        input.typeText("314")
+        XCTAssertFalse(send.isEnabled)
+        XCTAssertTrue(deny.isHittable)
+        deny.tap()
+        XCTAssertTrue(deny.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(send.wait(for: \.isEnabled, toEqual: true, timeout: 5))
+        XCTAssertEqual(input.value as? String, "314")
+    }
+
+    @MainActor
+    func testQueueGesturePreservesDraftWhenCancelled() {
+        let app = chineseApp()
+        app.launchArguments += ["-test-remote-chat", "-test-queue"]
+        app.launch()
+        let row = app.descendants(matching: .any)["open-live/fixture"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 15))
+        row.tap()
+        let stop = app.buttons["remoteStop"].firstMatch
+        XCTAssertTrue(stop.waitForExistence(timeout: 12))
+        let input = app.descendants(matching: .any)["remoteDraft"].firstMatch
+        let send = app.buttons["remoteSend"].firstMatch
+        let queued = app.descendants(matching: .any)["queuedInput"].firstMatch
+        input.tap()
+        input.typeText("101")
+        XCTAssertTrue(send.waitForExistence(timeout: 6))
+        XCTAssertFalse(stop.frame.intersects(send.frame))
+        send.tap()
+        XCTAssertTrue(send.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(stop.waitForExistence(timeout: 5))
+        XCTAssertFalse(queued.exists)
+        input.tap()
+        input.typeText("202")
+        XCTAssertTrue(send.waitForExistence(timeout: 6))
+        send.press(forDuration: 0.35)
+        XCTAssertEqual(input.value as? String, "202")
+        XCTAssertFalse(queued.exists)
+        send.press(forDuration: 1)
+        XCTAssertTrue(queued.waitForExistence(timeout: 6))
+        XCTAssertFalse(send.exists)
+        XCTAssertTrue(stop.exists)
+        capture("QueuedInput")
+    }
+
+    @MainActor
     func testModelAndReasoning() {
         let app = chineseApp()
         app.launchArguments.append("-test-remote-chat")

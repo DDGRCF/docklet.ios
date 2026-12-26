@@ -3,6 +3,7 @@ import SwiftUI
 struct MessageProse: View {
     let source: String
     let term: String
+    var decorate: ((AttributedString) -> AttributedString)? = nil
 
     var body: some View {
         let sections = ProseSection.parse(source)
@@ -17,7 +18,8 @@ struct MessageProse: View {
 
     private func rich(_ text: String) -> Text {
         let parsed = try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
-        return Text((parsed ?? AttributedString(text)).marking(term))
+        let value = (parsed ?? AttributedString(text)).marking(term)
+        return Text(decorate?(value) ?? value)
     }
 
     @ViewBuilder private func section(_ value: ProseSection) -> some View {

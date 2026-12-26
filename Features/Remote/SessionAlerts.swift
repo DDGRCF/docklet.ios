@@ -74,7 +74,7 @@ struct AlertPreferences: View {
     private let key = UUID().uuidString
     private let tool: String
     private let stationId: String
-    private let convId: String
+    private var convId: String
     private let sid: String
     private let center = UNUserNotificationCenter.current()
 
@@ -87,6 +87,7 @@ struct AlertPreferences: View {
     }
 
     func refresh(_ chat: RemoteChat) {
+        convId = chat.conversation
         let phase = SessionSignal.resolve(connected: chat.canWrite, requests: chat.requests.map { $0.number("kind") },
                                           running: chat.running, failed: chat.taskFailed)
         let count = chat.requests.count
@@ -155,7 +156,7 @@ struct AlertPreferences: View {
             case .question: "question"
             default: "idle"
             }
-            if let png = PixelImageRenderer.notificationPNG(slot: custom.portrait, mood: mood) {
+            if let png = PixelImageRenderer.notificationPNG(slot: custom.portrait, mood: mood, stage: custom.growth.stage) {
                 let url = FileManager.default.temporaryDirectory.appendingPathComponent("docklet-avatar-\(UUID().uuidString).png")
                 if (try? png.write(to: url, options: .atomic)) != nil,
                    let attachment = try? UNNotificationAttachment(identifier: "avatar", url: url, options: nil) {

@@ -57,7 +57,7 @@ struct TransferList: View {
                 Button("重试") { load() }
             } else {
                 files(downloads, footer: space.account.library == nil ? NSLocalizedString("仅保留本次会话的记录。", comment: "") :
-                    NSLocalizedString("此工作站最近 100 条下载记录。点按重新下载，左滑仅移除本机记录。", comment: ""))
+                    NSLocalizedString("最近 100 条下载记录。点按优先使用已校验的缓存，长按可重新下载，左滑仅移除记录。", comment: ""))
             }
         case .uploads:
             let uploads = chat.transfers.filter { $0.uploading && matches($0.name) }
@@ -123,7 +123,7 @@ struct TransferList: View {
             ForEach(rows) { item in
                 Button {
                     chat.panel = nil
-                    chat.download(item.id, name: item.name, expected: item.hash, reload: scope == .downloads)
+                    chat.download(item.id, name: item.name, expected: item.hash)
                 } label: {
                     HStack {
                         VStack(alignment: .leading) {
@@ -138,10 +138,16 @@ struct TransferList: View {
                             }
                         }
                         Spacer()
-                        Image(systemName: scope == .downloads ? "arrow.clockwise" : "arrow.down.circle")
+                        Image(systemName: scope == .downloads ? "doc.viewfinder" : "arrow.down.circle")
                     }
                 }
                 .accessibilityIdentifier("attachment-" + item.id)
+                .contextMenu {
+                    Button("重新下载", systemImage: "arrow.clockwise") {
+                        chat.panel = nil
+                        chat.download(item.id, name: item.name, expected: item.hash, reload: true)
+                    }
+                }
                 .disabled(chat.busy || !chat.connected || worker != nil)
                 .swipeActions {
                     if scope == .downloads, let library = space.account.library {

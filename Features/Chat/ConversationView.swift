@@ -1,14 +1,16 @@
 import SwiftUI
+import BotMotion
 
 struct ConversationView: View {
     let session: DemoSession?
     private var offline: SavedThread?
-    private var savedMessages: [ChatMessage] = []
     let remote: RemoteChat?
     let space: RemoteWorkspace?
     @State private var follow = true
     @State private var inspecting = false
-    private var messages: [ChatMessage] { remote?.timeline.messages ?? session?.messages ?? savedMessages }
+    @State private var transcript = ConversationTranscript([])
+    private var messages: [ChatMessage] { transcript.messages }
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var width
     @AppStorage private var quoteID: String
     @State private var searching = false
@@ -24,6 +26,7 @@ struct ConversationView: View {
         remote = nil
         space = nil
         self.session = session
+        _transcript = State(initialValue: ConversationTranscript(session.messages))
         _quoteID = AppStorage(wrappedValue: "", session.draftKey + ".quote")
     }
 
@@ -39,7 +42,7 @@ struct ConversationView: View {
         remote = nil
         space = nil
         offline = copy
-        savedMessages = messages
+        _transcript = State(initialValue: ConversationTranscript(messages))
         _quoteID = AppStorage(wrappedValue: "", "demo.unused")
     }
 
@@ -55,13 +58,34 @@ struct ConversationView: View {
 
     private var avatarKey: String {
         guard let remote, let space else { return "" }
-        let conv = remote.conversation.isEmpty ? space.conversationID(remote.entry) : remote.conversation
-        return conv.isEmpty ? remote.entry.sessionID : conv
+        return space.avatarKey(remote.entry)
     }
 
     private var customAvatar: AgentIdentity? {
         guard let remote, let space, !avatarKey.isEmpty else { return nil }
         return space.avatars.getOrNull(avatarKey, tool: remote.entry.tool)
+    }
+
+    private var activeController: AgentAvatarController? {
+        guard customAvatar != nil, remote?.canWrite == true, scenePhase == .active else { return nil }
+        return avatarController
+    }
+
+    private var decisionMember: AvatarDecisionMember? {
+        guard let remote, remote.entry.backend == 3, !remote.entry.terminal, remote.canWrite,
+              let identity = customAvatar, scenePhase == .active else { return nil }
+        return AgentIdentity.decisionMember(tool: remote.entry.tool, identity: identity,
+                                            state: remote.running ? "working" : "idle")
+    }
+
+    private func observeReply(in content: ConversationTranscript) {
+        guard let controller = activeController, remote?.entry.backend == 3 else { return }
+        if let latest = content.messages.last(where: { $0.role == .user }), content.tasks[latest.id] != nil {
+            // 工作会话中的群任务仅由发起它的群聊页面处理。
+            controller.forgetDialogue()
+            return
+        }
+        controller.observe(messages: content.messages, phase: headerAvatarPhase)
     }
 
     private var headerAvatarPhase: String {
@@ -82,62 +106,19 @@ struct ConversationView: View {
 
     var body: some View {
         ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 24) {
-                    if let remote {
-                        TranscriptHeader(chat: remote)
-                    } else if let offline {
-                        Text(String(format: NSLocalizedString("离线副本 · %1$@", comment: ""), "\(offline.savedAt.formatted())")).font(.footnote).foregroundStyle(.secondary)
-                    } else if let session {
-                        Text(session.title)
-                        .font(.title.weight(.semibold))
-                        .accessibilityAddTraits(.isHeader)
-                    }
-                    ForEach(messages) { message in
-                        messageView(message)
-                            .id(message.id)
-                    }
-                    if let remote {
-                        StreamingReply(chat: remote, avatar: customAvatar)
-                        Color.clear.frame(height: 1).id("tail")
-                            .onScrollVisibilityChange { follow = $0 }
-                    }
-                }
-                .padding(.horizontal, width == .regular ? 32 : 20)
-                .padding(.vertical, width == .regular ? 32 : 16)
-                .frame(maxWidth: SidekickStyle.readingWidth)
-                .frame(maxWidth: .infinity)
-            }
+            transcriptList
             .defaultScrollAnchor(remote != nil && follow && !searching ? .bottom : nil, for: .sizeChanges)
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle(navigationTitle)
             .navigationBarTitleDisplayMode(.inline)
             .background(SidekickStyle.paper)
             .toolbar {
-                if let remote, let space, !avatarKey.isEmpty {
+                if let remote, !avatarKey.isEmpty {
                     ToolbarItem(placement: .principal) {
-                        Button {
-                            if customAvatar != nil {
-                                let dizzy = avatarController.tap()
-                                if dizzy { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
-                                else { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
-                            }
+                        ConversationTitle(chat: remote, title: navigationTitle, avatar: customAvatar,
+                                          phase: headerAvatarPhase, controller: avatarController) {
                             editingAvatar = true
-                        } label: {
-                            HStack(spacing: 7) {
-                                if let customAvatar {
-                                    AgentAvatar(identity: customAvatar, size: 28, phase: headerAvatarPhase, controller: avatarController)
-                                } else {
-                                    AgentIcon(tool: remote.entry.tool, size: 20)
-                                }
-                                Text(verbatim: navigationTitle)
-                                    .font(.headline).lineLimit(1).truncationMode(.tail)
-                                    .foregroundStyle(.primary)
-                            }
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(Text(verbatim: navigationTitle))
-                        .accessibilityHint("avatar.sheet_title")
                     }
                 }
                 ToolbarItem(placement: .primaryAction) {
@@ -172,7 +153,10 @@ struct ConversationView: View {
                 }
             }
             .onChange(of: remote?.canWrite) { _, writable in
-                if writable != true { inspecting = false }
+                if writable != true {
+                    inspecting = false
+                    avatarController.forgetDialogue()
+                }
             }
             .safeAreaInset(edge: .top, spacing: 0) {
                 if searching {
@@ -195,7 +179,7 @@ struct ConversationView: View {
                             .glassEffect()
                             .accessibilityIdentifier("jumpToLatest")
                         }
-                        RemoteComposer(chat: remote, space: space, editing: $editing, avatarController: avatarController) { id in
+                        RemoteComposer(chat: remote, space: space, editing: $editing, avatarController: activeController) { id in
                             editing = false
                             proxy.scrollTo(id, anchor: .top)
                         }
@@ -211,19 +195,45 @@ struct ConversationView: View {
                 position = 0
                 hits = ChatMessage.results(in: messages, query: text)
             }
-            .onChange(of: remote?.timeline.revision) { previous, value in
+            .onChange(of: remote?.timeline.revision, initial: true) { previous, _ in
+                guard let remote else { return }
+                let updated = ConversationTranscript(remote.timeline.messages)
+                transcript = updated
+                observeReply(in: updated)
                 if searching {
-                    position = 0
-                    hits = ChatMessage.results(in: messages, query: query)
+                    let match = currentHit
+                    hits = ChatMessage.results(in: updated.messages, query: query)
+                    position = match.flatMap { hits.firstIndex(of: $0) } ?? 0
                 } else if follow || previous == 0 {
                     proxy.scrollTo("tail", anchor: .bottom)
                 }
             }
+            .onChange(of: decisionMember, initial: true) { _, member in
+                avatarController.dialogue.setMember(member)
+            }
+            .onChange(of: headerAvatarPhase) { _, _ in
+                observeReply(in: transcript)
+            }
+            .onChange(of: remote?.conversation) { old, new in
+                if let old, !old.isEmpty, old != new {
+                    lastStreamLen = 0
+                    avatarController.forgetDialogue()
+                    editingAvatar = false
+                }
+            }
+            .onChange(of: customAvatar != nil) { _, custom in
+                if !custom { avatarController.forgetDialogue() }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase != .active { avatarController.forgetDialogue() }
+            }
+            .onDisappear { avatarController.forgetDialogue() }
+            .onChange(of: remote?.timeline.streaming.string("turn_id")) { _, _ in lastStreamLen = 0 }
             .onChange(of: remote?.timeline.streaming.number("revision")) { _, _ in
                 if follow && !searching { proxy.scrollTo("tail", anchor: .bottom) }
                 let len = (remote?.timeline.streaming.string("text").count ?? 0) + (remote?.timeline.streaming.string("thinking").count ?? 0)
                 if len > lastStreamLen {
-                    avatarController.onStreamChunk(chars: len - lastStreamLen)
+                    activeController?.onStreamChunk(chars: len - lastStreamLen)
                 }
                 lastStreamLen = len
             }
@@ -233,17 +243,51 @@ struct ConversationView: View {
         }
     }
 
+    private var transcriptList: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 24) {
+                if let remote {
+                    TranscriptHeader(chat: remote)
+                } else if let offline {
+                    Text(String(format: NSLocalizedString("离线副本 · %1$@", comment: ""), "\(offline.savedAt.formatted())")).font(.footnote).foregroundStyle(.secondary)
+                } else if let session {
+                    Text(session.title)
+                    .font(.title.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                }
+                ForEach(messages) { message in
+                    messageView(message)
+                        .id(message.id)
+                }
+                if let remote {
+                    StreamingReply(chat: remote, avatar: customAvatar, phase: headerAvatarPhase,
+                                   controller: activeController)
+                    Color.clear.frame(height: 1).id("tail")
+                        .onScrollVisibilityChange { follow = $0 }
+                }
+            }
+            .padding(.horizontal, width == .regular ? 32 : 20)
+            .padding(.vertical, width == .regular ? 32 : 16)
+            .frame(maxWidth: SidekickStyle.readingWidth)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
     private func messageView(_ message: ChatMessage) -> some View {
         let term = message.id == currentHit ? query.trimmingCharacters(in: .whitespacesAndNewlines) : ""
         let user = message.role == .user
         let blocks = remote?.timeline.displayBlocks(for: message) ?? message.blocks
-        let quotable = remote?.canWrite ?? (session != nil)
+        let canAct = transcript.tasks[message.id]?.pending != true
+        let quotable = canAct && (remote?.canWrite ?? (session != nil))
         return VStack(alignment: .leading, spacing: 8) {
             if !user {
                 HStack(spacing: 8) {
                     if message.role == .assistant {
                         if let tool = remote?.entry.tool ?? offline?.tool {
-                            AgentIconOrAvatar(tool: tool, identity: customAvatar, iconSize: 24, avatarSize: 26, phase: "idle")
+                            let live = transcript.latestAnswer == message.id && remote?.running != true
+                            AgentIconOrAvatar(tool: tool, identity: customAvatar, iconSize: 24, avatarSize: 26,
+                                              phase: live ? headerAvatarPhase : "still",
+                                              controller: live ? activeController : nil, mirror: live)
                         } else { DockletMark(size: 24) }
                     }
                     Text(author(message.role)).font(.subheadline.weight(.semibold))
@@ -256,16 +300,25 @@ struct ConversationView: View {
                     Spacer(minLength: 12)
                     if quotable { MessageActions(message: message) { reply(message) } }
                 }
-                VStack(alignment: .leading, spacing: 16) {
-                    ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                        content(block, term: term)
+                if let prompt = transcript.tasks[message.id], term.isEmpty {
+                    VStack(alignment: .trailing, spacing: 8) {
+                        GroupTaskCard(prompt: prompt)
+                        ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                            if case .media = block { content(block, term: "") }
+                        }
                     }
+                } else {
+                    VStack(alignment: .leading, spacing: 16) {
+                        ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                            content(block, term: term)
+                        }
+                    }
+                    .padding(.horizontal, user ? 16 : 0)
+                    .padding(.vertical, user ? 12 : 0)
+                    .background(user ? SidekickStyle.prompt : Color.clear,
+                                in: .rect(topLeadingRadius: 20, bottomLeadingRadius: 20,
+                                          bottomTrailingRadius: 6, topTrailingRadius: 20))
                 }
-                .padding(.horizontal, user ? 16 : 0)
-                .padding(.vertical, user ? 12 : 0)
-                .background(user ? SidekickStyle.prompt : Color.clear,
-                            in: .rect(topLeadingRadius: 20, bottomLeadingRadius: 20,
-                                      bottomTrailingRadius: 6, topTrailingRadius: 20))
                 if !user { Spacer(minLength: 0) }
             }
         }
@@ -273,8 +326,10 @@ struct ConversationView: View {
         .contentShape(Rectangle())
         .contextMenu {
             if quotable { Button("引用", systemImage: "arrowshape.turn.up.left") { reply(message) } }
-            Button("复制全文", systemImage: "doc.on.doc") { UIPasteboard.general.string = message.markdown }
-            ShareLink(item: message.markdown) { Label("分享消息", systemImage: "square.and.arrow.up") }
+            if canAct {
+                Button("复制全文", systemImage: "doc.on.doc") { UIPasteboard.general.string = message.markdown }
+                ShareLink(item: message.markdown) { Label("分享消息", systemImage: "square.and.arrow.up") }
+            }
         }
     }
 

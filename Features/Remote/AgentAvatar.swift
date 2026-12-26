@@ -2,126 +2,11 @@ import SwiftUI
 import Observation
 import UIKit
 import BotMotion
+import CoreMotion
 
-/// 单个会话的自定义像素头像配置，仅保存在本机。
-struct AgentIdentity: Equatable, Sendable {
-    var tool: String
-    var portrait: Int
-    var name: String
-    var bio: String = ""
-
-    init(tool: String, portrait: Int? = nil, name: String = "", bio: String = "") {
-        self.tool = tool
-        let slot = portrait ?? PixelStack.defaultSlot(for: tool)
-        self.portrait = CabinCatalog.valid(slot) ? slot : PixelStack.defaultSlot(for: tool)
-        self.name = name.isEmpty ? tool : name
-        self.bio = bio
-    }
-}
-
-/// 按 `(stationId, conversationId.ifEmpty { sessionId })` 严格按单个会话存储头像配置。
-/// 未设置时 `getOrNull` 返回 `nil`，调用方保持原有 `AgentIcon` 与工具名称。
-@MainActor @Observable
-final class AgentIdentities {
-    nonisolated static let defaultsKey = "conversation-avatars"
-
-    let stationId: String
-    private var revision = 0
-    private let defaults: UserDefaults
-    private let catalog: String
-
-    init(stationId: String, defaults: UserDefaults = .standard, groupMembers: Bool = false) {
-        self.catalog = groupMembers ? "group-member-avatars" : Self.defaultsKey
-        self.stationId = stationId
-        self.defaults = defaults
-    }
-
-    private func storageDict() -> [String: [String: Any]] {
-        defaults.dictionary(forKey: catalog) as? [String: [String: Any]] ?? [:]
-    }
-
-    private func fullKey(_ sessionKey: String) -> String {
-        "\(stationId)/\(sessionKey)"
-    }
-
-    func getOrNull(_ sessionKey: String, tool: String) -> AgentIdentity? {
-        _ = revision
-        let trimmed = sessionKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let record = storageDict()[fullKey(trimmed)],
-              let slot = record["avatar"] as? Int,
-              CabinCatalog.valid(slot) else { return nil }
-        let name = (record["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? tool
-        let bio = record["bio"] as? String ?? ""
-        return AgentIdentity(tool: tool, portrait: slot, name: name, bio: bio)
-    }
-
-    func draftOrDefault(_ sessionKey: String, tool: String) -> AgentIdentity {
-        getOrNull(sessionKey, tool: tool) ?? AgentIdentity(tool: tool, name: catalog == Self.defaultsKey ? tool : tool.capitalized)
-    }
-
-    func save(_ sessionKey: String, _ item: AgentIdentity) {
-        let trimmed = sessionKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        var dict = storageDict()
-        let cleanName = String(item.name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(24))
-        dict[fullKey(trimmed)] = [
-            "avatar": CabinCatalog.valid(item.portrait) ? item.portrait : PixelStack.defaultSlot(for: item.tool),
-            "name": cleanName.isEmpty ? item.tool : cleanName,
-            "bio": String(item.bio.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80)),
-        ]
-        defaults.set(dict, forKey: catalog)
-        revision += 1
-    }
-
-    func clear(_ sessionKey: String) {
-        let trimmed = sessionKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        var dict = storageDict()
-        dict.removeValue(forKey: fullKey(trimmed))
-        defaults.set(dict, forKey: catalog)
-        revision += 1
-    }
-
-    /// 供通知栏直接读取指定会话的已设置头像；未设置则返回 `nil`。
-    nonisolated static func lookup(stationId: String, convId: String, sid: String, tool: String,
-                                   defaults: UserDefaults = .standard) -> AgentIdentity? {
-        let key = convId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? sid.trimmingCharacters(in: .whitespacesAndNewlines)
-            : convId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty,
-              let dict = defaults.dictionary(forKey: defaultsKey) as? [String: [String: Any]],
-              let record = dict["\(stationId)/\(key)"],
-              let slot = record["avatar"] as? Int,
-              CabinCatalog.valid(slot) else { return nil }
-        let name = (record["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? tool
-        let bio = record["bio"] as? String ?? ""
-        return AgentIdentity(tool: tool, portrait: slot, name: name, bio: bio)
-    }
-}
-
-/// 将 `PixelStack` 的 96×96 ARGB 缓冲区转为锐利 `CGImage` / `UIImage`，并提供 192×192 圆形通知栏 PNG。
+/// 系统通知沿用会话的成长阶段与任务图标。
+@MainActor
 enum PixelImageRenderer {
-    private static let colorSpace = CGColorSpaceCreateDeviceRGB()
-    private static let bitmapInfo = CGBitmapInfo(
-        rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-    )
-
-    static func makeCGImage(from pixels: [UInt32], size: Int = PixelStack.resolution) -> CGImage? {
-        let bytesPerRow = size * MemoryLayout<UInt32>.stride
-        let data = pixels.withUnsafeBufferPointer { Data(buffer: $0) }
-        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
-        return CGImage(
-            width: size, height: size,
-            bitsPerComponent: 8, bitsPerPixel: 32,
-            bytesPerRow: bytesPerRow,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo,
-            provider: provider,
-            decode: nil, shouldInterpolate: false, intent: .defaultIntent
-        )
-    }
-
     static func color(from argb: UInt32) -> Color {
         Color(
             red: Double((argb >> 16) & 0xFF) / 255.0,
@@ -139,28 +24,9 @@ enum PixelImageRenderer {
         )
     }
 
-    static func still(_ slot: Int, pose: StackPose, step: Int = 0) -> CGImage? {
-        if CabinCatalog.usesAtlas(slot) { return CabinSprites.frame(slot, CabinSprites.clip(pose.mood), step) }
-        let n = PixelStack.resolution
-        var pixels = Array(repeating: UInt32(0), count: n * n)
-        var mask = Array(repeating: false, count: n * n)
-        PixelStack.render(character: PixelStack.character(slot: slot), pose: pose, out: &pixels, maskScratch: &mask)
-        return makeCGImage(from: pixels, size: n)
-    }
-
-    /// 供 UNNotificationAttachment 使用的圆形像素头像 PNG。
-    static func notificationPNG(slot: Int, mood: String = "idle") -> Data? {
-        let badge: String? = switch mood {
-        case "done": "ok"
-        case "approval": "approve"
-        case "question": "ask"
-        case "failed": "alert"
-        case "working": "keys"
-        default: nil
-        }
-        let pose = StackPose(yaw: 0, mood: mood, laptop: mood == "working", badge: badge)
-        guard let cg = still(slot, pose: pose, step: 4) else { return nil }
-        let outSize = 192
+    static func notificationPNG(slot: Int, mood: String = "idle", stage: Int = 0) -> Data? {
+        guard let cg = CabinSprites.growth(slot, stage) ?? CabinSprites.frame(slot, CabinSprites.clip(mood), 4) else { return nil }
+        let outSize: CGFloat = 192
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = false
@@ -171,25 +37,16 @@ enum PixelImageRenderer {
             ctx.cgContext.clip()
             uiColor(from: CabinCatalog.background(slot)).setFill()
             ctx.cgContext.fill(rect)
-            ctx.cgContext.interpolationQuality = .none
-            ctx.cgContext.translateBy(x: 0, y: CGFloat(outSize))
-            ctx.cgContext.scaleBy(x: 1, y: -1)
-            ctx.cgContext.draw(cg, in: rect)
+            ctx.cgContext.interpolationQuality = .high
+            UIImage(cgImage: cg).draw(in: rect)
+            if let mark = CabinSprites.symbol(mood), let icon = UIImage(systemName: mark) {
+                let badge = CGRect(x: 119, y: 20, width: 50, height: 50)
+                UIColor.white.setFill()
+                ctx.cgContext.fillEllipse(in: badge)
+                icon.withTintColor(.systemIndigo, renderingMode: .alwaysOriginal).draw(in: badge)
+            }
         }
         return image.pngData()
-    }
-}
-
-@MainActor private enum PixelStillCache {
-    static let cache = NSCache<NSNumber, UIImage>()
-
-    static func image(slot: Int) -> UIImage? {
-        let key = NSNumber(value: slot)
-        if let hit = cache.object(forKey: key) { return hit }
-        guard let cg = PixelImageRenderer.still(slot, pose: StackPose(yaw: 0, mood: "idle")) else { return nil }
-        let img = UIImage(cgImage: cg)
-        cache.setObject(img, forKey: key)
-        return img
     }
 }
 
@@ -198,7 +55,23 @@ enum PixelImageRenderer {
 final class AgentAvatarController {
     private static let burstPool = ["heart", "star", "note", "spark"]
 
-    var wake = 0
+    var frame: AvatarFrame?
+    private var performanceUntil = 0.0
+    let dialogue = AvatarDialogue()
+
+    var performing: Bool { nowMs < performanceUntil }
+
+    func signature() {
+        dialogue.interrupt()
+        performanceUntil = nowMs + 1500
+    }
+
+    func forgetDialogue() { dialogue.clear() }
+
+    func observe(messages: [ChatMessage], phase: String) {
+        dialogue.observe(messages: messages, phase: phase)
+    }
+
     private var lookX: Float = 0
     private var lookY: Float = 0
     private var lastTypeMs: Double = 0
@@ -225,14 +98,13 @@ final class AgentAvatarController {
         lookY = -0.8
         if delta <= -3 { lastDeleteMs = now }
         if text.hasSuffix("@") || text.hasSuffix("/") { lastIdeaMs = now }
-        wake &+= 1
     }
 
-    func onSend() {
+    func onSend(text: String = "", after: String? = nil) {
+        dialogue.sent(text: text, after: after)
         sendStartMs = nowMs
         lookX = 0
         lookY = 0
-        wake &+= 1
     }
 
     func onStreamChunk(chars: Int) {
@@ -242,11 +114,11 @@ final class AgentAvatarController {
         lastStreamMs = now
         let instant = min(1, max(0, Float(chars) / Float(dt) * 18.0))
         streamRate = streamRate * 0.55 + instant * 0.45
-        wake &+= 1
     }
 
     @discardableResult
     func tap() -> Bool {
+        dialogue.interrupt()
         let now = nowMs
         tapTimes.removeAll { now - $0 > 1100 }
         tapTimes.append(now)
@@ -255,7 +127,6 @@ final class AgentAvatarController {
             burstKind = Self.burstPool[Int.random(in: 0..<Self.burstPool.count)]
         }
         tapStartMs = now
-        wake &+= 1
         return dizzy
     }
 
@@ -319,218 +190,225 @@ final class AgentAvatarController {
     }
 }
 
-/// 实时 96×96 高清像素头像组件，支持减少动态效果与后台暂停。
+@MainActor private final class AvatarMotion {
+    static let shared = AvatarMotion()
+    private let sensor = CMMotionManager()
+    private var count = 0
+    private var balance = AvatarBalance()
+    private var orientation: UIDeviceOrientation = .unknown
+
+    func acquire() {
+        count += 1
+        guard count == 1, sensor.isDeviceMotionAvailable else { return }
+        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        sensor.deviceMotionUpdateInterval = 1 / 25
+        sensor.startDeviceMotionUpdates()
+    }
+
+    func release() {
+        count -= 1
+        guard count == 0, sensor.isDeviceMotionAvailable else { return }
+        sensor.stopDeviceMotionUpdates()
+        UIDevice.current.endGeneratingDeviceOrientationNotifications()
+        balance = AvatarBalance()
+    }
+
+    func sample() -> AvatarBalance {
+        guard let input = sensor.deviceMotion else { return balance }
+        let device = UIDevice.current.orientation
+        if device.isValidInterfaceOrientation && device != orientation {
+            orientation = device
+            balance = AvatarBalance()
+        }
+        func axes(_ x: Double, _ y: Double) -> (Double, Double) {
+            switch orientation {
+            case .landscapeLeft: (-y, x)
+            case .landscapeRight: (y, -x)
+            case .portraitUpsideDown: (-x, -y)
+            default: (x, y)
+            }
+        }
+        let g = axes(input.gravity.x, input.gravity.y)
+        let a = axes(input.userAcceleration.x, input.userAcceleration.y)
+        balance.sample(t: input.timestamp, gravityX: g.0, gravityY: g.1, ax: a.0, ay: a.1, az: input.userAcceleration.z)
+        return balance
+    }
+}
+
+struct AvatarFrame {
+    let portrait: Int
+    let seed: Int32
+    let image: UIImage
+    var x = 0.0, y = 0.0
+    var tilt = 0.0
+    var mark: String?
+}
+
 struct AgentAvatar: View {
     let identity: AgentIdentity
     let size: CGFloat
-    var phase: String = "still"
-    var yawOverride: Float? = nil
-    var controller: AgentAvatarController? = nil
-
+    var phase = "still"
+    var yawOverride: Float?
+    var controller: AgentAvatarController?
+    var mirror = false
+    var badge = false
+    var previewStage: Int?
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.scenePhase) private var scene
-    @State private var elapsedMs = 0
-    @State private var frameImage: UIImage?
+    @State private var current: AvatarFrame?
+
+    private var live: Bool {
+        !reduced && scene == .active && phase != "still" && previewStage == nil && yawOverride == nil
+    }
+
+    private var fallback: UIImage? {
+        let slot = identity.portrait
+        if let yawOverride, let image = CabinSprites.frame(slot, .orbit, Int((yawOverride * 8 / Float.pi).rounded())) {
+            return UIImage(cgImage: image)
+        }
+        guard let image = CabinSprites.growth(slot, previewStage ?? identity.growth.stage) else { return nil }
+        return UIImage(cgImage: image)
+    }
+
+    private var displayed: AvatarFrame? {
+        guard live, let frame = mirror ? controller?.frame : current,
+              frame.portrait == identity.portrait, frame.seed == identity.growth.seed else { return nil }
+        return frame
+    }
 
     var body: some View {
-        let character = PixelStack.character(slot: identity.portrait)
-        let action = PixelStack.resolveAction(phase)
-        let staticMode = (reduced || scene != .active || action == "still") && yawOverride == nil && controller == nil
-        let shown = staticMode ? (PixelStillCache.image(slot: identity.portrait) ?? frameImage) : frameImage
-        Group {
-            if let shown {
-                Image(uiImage: shown)
-                    .renderingMode(.original)
-                    .resizable()
-                    .interpolation(.none)
+        let frame = displayed
+        ZStack(alignment: .topTrailing) {
+            if let image = frame?.image ?? fallback {
+                Image(uiImage: image).resizable().interpolation(.high)
+                    .rotationEffect(.radians(frame?.tilt ?? 0))
+                    .offset(x: CGFloat(frame?.x ?? 0) * min(6, size * 0.1), y: CGFloat(frame?.y ?? 0) * min(4, size * 0.09))
             } else {
-                Color.clear
+                AgentIcon(tool: identity.tool, size: size * 0.78)
+            }
+            if let mark = frame?.mark ?? CabinSprites.symbol(phase) {
+                Image(systemName: mark)
+                    .symbolRenderingMode(.palette).foregroundStyle(.white, SidekickStyle.accent)
+                    .font(.system(size: size * 0.35, weight: .bold))
+                    .shadow(color: .black.opacity(0.3), radius: 1)
             }
         }
         .frame(width: size, height: size)
-        .background(PixelImageRenderer.color(from: CabinCatalog.background(identity.portrait)))
-        .clipShape(Circle())
-        .overlay(Circle().strokeBorder(Color(red: 0.13, green: 0.14, blue: 0.31).opacity(0.14), lineWidth: 0.75))
+        .overlay(alignment: .bottomTrailing) {
+            if badge {
+                AgentIcon(tool: identity.tool, size: min(17, size * 0.38)).padding(1.5)
+                    .background(SidekickStyle.surface, in: Circle()).offset(x: 2, y: 2)
+            }
+        }
         .accessibilityHidden(true)
-        .task(id: "\(identity.portrait)-\(action)-\(yawOverride ?? 999)-\(staticMode)-\(controller?.wake ?? 0)") {
-            guard !staticMode else { return }
-            let n = PixelStack.resolution
-            var pixels = Array(repeating: UInt32(0), count: n * n)
-            var mask = Array(repeating: false, count: n * n)
-            let offset = PixelStack.phaseOffsetMs(seed: identity.tool)
-            let start = ProcessInfo.processInfo.systemUptime
+        .task(id: badge && controller != nil && live) {
+            guard badge, controller != nil, live, AvatarInstallation.shared.enabled else { return }
+            try? await AvatarEngineHost.shared.load()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            if badge && controller != nil { AvatarInstallation.shared.unload() }
+        }
+        .task(id: "\(identity.portrait)/\(identity.growth.record)/\(phase)/\(live)/\(mirror)") {
+            guard !mirror else { return }
+            guard live else { current = nil; controller?.frame = nil; return }
+            let motion = AvatarMotion.shared
+            motion.acquire()
+            defer {
+                motion.release()
+                controller?.frame = nil
+            }
             while !Task.isCancelled {
-                elapsedMs = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
-                let inter = controller?.sample() ?? StackInteraction()
-                if CabinCatalog.usesAtlas(identity.portrait) {
-                    let clip: CabinClip = yawOverride != nil ? .orbit : (inter.tapProgress > 0 ? .earRight : CabinSprites.clip(action))
-                    let step = yawOverride.map { Int(($0 * 8 / Float.pi).rounded()) } ?? (elapsedMs / 78)
-                    if let cg = CabinSprites.frame(identity.portrait, clip, step) { frameImage = UIImage(cgImage: cg) }
-                    if yawOverride != nil { break }
-                    do { try await Task.sleep(for: .milliseconds(78)) } catch { break }
-                    continue
+                if let frame = render(motion.sample()) {
+                    current = frame
+                    controller?.frame = frame
                 }
-                var pose = PixelStack.pose(action, elapsedMs: elapsedMs, reduced: reduced, phaseOffsetMs: offset, interaction: inter)
-                if let yawOverride { pose.yaw = yawOverride }
-                PixelStack.render(character: character, pose: pose, out: &pixels, maskScratch: &mask)
-                if let cg = PixelImageRenderer.makeCGImage(from: pixels, size: n) {
-                    frameImage = UIImage(cgImage: cg)
-                }
-                if yawOverride != nil && controller?.hasActiveFx() != true { break }
-                let interval: Int = controller?.hasActiveFx() == true ? 36 : (action == "working" || action == "dance" ? 42 : 66)
-                do { try await Task.sleep(for: .milliseconds(interval)) }
+                do { try await Task.sleep(for: .milliseconds(phase == "stopped" ? 240 : 78)) }
                 catch { break }
             }
         }
     }
+
+    private func render(_ motion: AvatarBalance) -> AvatarFrame? {
+        let slot = identity.portrait
+        let seed = identity.growth.seed
+        let elapsed = ProcessInfo.processInfo.systemUptime + Double(UInt32(bitPattern: seed) % 5000) / 1000
+        let interaction = controller?.sample() ?? StackInteraction()
+        let speed = 1.0 + Double(interaction.streamRate) * 0.35
+        var action = phase
+        var step = Int((elapsed / 0.078) + (speed - 1) * elapsed.truncatingRemainder(dividingBy: 1.25) / 0.078)
+        var mark = CabinSprites.symbol(phase)
+        let allowsTouch = !["approval", "question", "failed", "dispatch", "stopped", "summarizing"].contains(phase)
+        if allowsTouch && controller?.performing == true {
+            action = CabinSprites.signature(slot)
+            mark = CabinSprites.signatureMark(slot)
+        } else if allowsTouch && interaction.tapProgress > 0 {
+            action = interaction.dizzy ? "spin" : "shy"
+            mark = interaction.dizzy ? "star.circle.fill" : "heart.circle.fill"
+            step = Int(interaction.tapProgress * 15)
+        } else if allowsTouch && interaction.sendProgress > 0 {
+            action = "wave"
+            mark = "paperplane.circle.fill"
+        } else if allowsTouch, interaction.typingEnergy <= 0, let intention = controller?.dialogue.action {
+            action = intention
+            mark = CabinSprites.symbol(intention)
+        } else if phase == "idle" {
+            if interaction.typingEnergy > 0 {
+                action = interaction.lookX < 0 ? "peek" : "peek_right"
+                if interaction.surprised { mark = "exclamationmark.circle.fill" }
+                if interaction.triggerIdea { mark = "lightbulb.circle.fill" }
+            } else if abs(motion.depth) > 0.18 {
+                action = CabinCatalog.grounded(slot) ? "walk" : "wave"
+            } else if abs(motion.x) > 0.4 {
+                action = motion.x > 0 ? "peek_right" : "peek"
+            } else {
+                let beat = Int(elapsed / 1.25) % 10
+                if beat == 4 {
+                    switch identity.growth.preference {
+                    case .study: action = "read"
+                    case .train: action = "jump"
+                    case .bond: action = "wave"
+                    case nil: action = "peek"
+                    }
+                } else if interaction.sleepy && beat > 4 {
+                    action = "stopped"
+                    mark = "moon.zzz.fill"
+                } else if beat == 8 {
+                    action = "peek_right"
+                }
+            }
+        }
+
+        let still = action == "idle" && identity.growth.stage > 0 || action == "stopped"
+        let image = still ? CabinSprites.growth(slot, identity.growth.stage)
+            : CabinSprites.frame(slot, CabinSprites.clip(action), step)
+        guard let image else { return nil }
+        let sway = still ? 0.16 * sin(elapsed * 2.2) : 0
+        let strength = 0.86 + Double(UInt32(bitPattern: seed) % 24) / 100
+        let reacting = controller?.dialogue.action == action
+        let focusX = reacting ? (controller?.dialogue.lookX ?? 0) : 0
+        let focusY = reacting ? (controller?.dialogue.lookY ?? 0) : 0
+        let x = max(-1, min(1, motion.x * strength + focusX))
+        let y = max(-1, min(1, motion.y + sway - motion.depth * 0.55 + focusY))
+        return AvatarFrame(portrait: slot, seed: seed, image: UIImage(cgImage: image),
+                           x: x, y: y, tilt: x * 0.14, mark: mark)
+    }
 }
 
-/// 仅在该会话已设置自定义像素头像时显示 `AgentAvatar`，否则保留原有 `AgentIcon`。
 struct AgentIconOrAvatar: View {
     let tool: String
     let identity: AgentIdentity?
     var iconSize: CGFloat = 22
     var avatarSize: CGFloat = 26
     var phase: String = "idle"
+    var controller: AgentAvatarController?
+    var mirror = false
+    var badge = false
 
     var body: some View {
         if let identity {
-            AgentAvatar(identity: identity, size: avatarSize, phase: phase)
+            AgentAvatar(identity: identity, size: avatarSize, phase: phase, controller: controller, mirror: mirror, badge: badge)
         } else {
             AgentIcon(tool: tool, size: iconSize)
         }
-    }
-}
-
-func avatarCharacterLabel(_ id: String) -> String {
-    NSLocalizedString("avatar.\(id)", comment: "")
-}
-
-/// 单会话像素头像编辑面板：360° 拖动旋转、点击爆粒子/三连戳晕眩、分组选择与恢复默认。
-struct AgentAvatarEditor: View {
-    let store: AgentIdentities
-    let sessionKey: String
-    let tool: String
-    @State private var draft: AgentIdentity
-    @State private var hasCustom: Bool
-    @State private var section: Int
-    @State private var preview = "wave"
-    @State private var dragYaw: Float = 0
-    @State private var dragging = false
-    @State private var startYaw: Float = 0
-    @State private var controller = AgentAvatarController()
-    @Environment(\.dismiss) private var dismiss
-
-    init(store: AgentIdentities, sessionKey: String, tool: String) {
-        self.store = store
-        self.sessionKey = sessionKey
-        self.tool = tool
-        let existing = store.getOrNull(sessionKey, tool: tool)
-        let initial = store.draftOrDefault(sessionKey, tool: tool)
-        _draft = State(initialValue: initial)
-        _section = State(initialValue: CabinCatalog.groups.firstIndex { $0.contains(initial.portrait) } ?? 0)
-        _hasCustom = State(initialValue: existing != nil)
-    }
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 12) {
-                    AgentAvatar(
-                        identity: draft,
-                        size: 112,
-                        phase: preview,
-                        yawOverride: dragging ? dragYaw : (dragYaw == 0 ? nil : dragYaw),
-                        controller: controller
-                    )
-                    .contentShape(Circle())
-                    .onTapGesture {
-                        let dizzy = controller.tap()
-                        if dizzy { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
-                        else { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
-                    }
-                    .gesture(
-                        DragGesture(minimumDistance: 6)
-                            .onChanged { value in
-                                if !dragging { dragging = true; startYaw = dragYaw }
-                                dragYaw = startYaw + Float(value.translation.width) * 0.028
-                            }
-                            .onEnded { _ in dragging = false }
-                    )
-                    Text("avatar.drag_hint").font(.caption).foregroundStyle(.secondary)
-                    Menu {
-                        ForEach(!CabinCatalog.usesAtlas(draft.portrait) ? PixelStack.actions : ["idle","wave","jump","thinking","shy","spin"], id: \.self) { action in
-                            Button {
-                                preview = action
-                                dragYaw = 0
-                            } label: {
-                                Text(LocalizedStringKey("avatar.\(action)"))
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text("avatar.motion")
-                            Text(LocalizedStringKey("avatar.\(preview)"))
-                            Image(systemName: "chevron.down")
-                        }.font(.subheadline).frame(minHeight: 40)
-                    }
-                    Picker("avatar.gallery", selection: $section) {
-                        Text("avatar.dolls").tag(0)
-                        Text("avatar.animals").tag(1)
-                        Text("avatar.blocks").tag(2)
-                        Text("avatar.cubeDolls").tag(3)
-                    }.pickerStyle(.segmented)
-                    HStack(spacing: 10) {
-                        ForEach(CabinCatalog.groups[section], id: \.self) { idx in
-                            Button {
-                                draft.portrait = idx
-                                dragYaw = 0
-                                preview = "wave"
-                                controller.tap()
-                            } label: {
-                                VStack(spacing: 4) {
-                                    AgentAvatar(identity: AgentIdentity(tool: tool, portrait: idx), size: 68, phase: "still")
-                                        .overlay(alignment: .bottomTrailing) {
-                                            if draft.portrait == idx {
-                                                Image(systemName: "checkmark.circle.fill")
-                                                    .foregroundStyle(.white, SidekickStyle.action)
-                                            }
-                                        }
-                                    Text(verbatim: avatarCharacterLabel(CabinCatalog.name(idx)))
-                                        .font(.caption.weight(.medium)).lineLimit(1)
-                                }.frame(maxWidth: .infinity)
-                            }.buttonStyle(.plain)
-                            .accessibilityAddTraits(draft.portrait == idx ? .isSelected : [])
-                        }
-                    }.padding(.vertical, 6)
-                    TextField("avatar.nickname", text: $draft.name)
-                        .onChange(of: draft.name) { _, value in draft.name = String(value.prefix(24)) }
-                    TextField("avatar.bio", text: $draft.bio)
-                        .onChange(of: draft.bio) { _, value in draft.bio = String(value.prefix(80)) }
-                    Text("avatar.local").font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-                    Button("avatar.apply") {
-                        store.save(sessionKey, draft)
-                        dismiss()
-                    }
-                    .disabled(draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .buttonStyle(.borderedProminent).controlSize(.large)
-                    if hasCustom {
-                        Button("avatar.reset", role: .destructive) {
-                            store.clear(sessionKey)
-                            dismiss()
-                        }
-                    }
-                }
-                .textFieldStyle(.roundedBorder)
-                .padding(20)
-            }
-            .navigationTitle("avatar.sheet_title")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("avatar.cancel") { dismiss() } }
-            }
-        }
-        .presentationDetents([.height(600), .large])
-        .presentationDragIndicator(.visible)
     }
 }

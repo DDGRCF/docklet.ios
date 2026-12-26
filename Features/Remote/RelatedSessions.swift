@@ -15,10 +15,25 @@ struct RelatedSessions: View {
         Section {
             if let parent = connections.parent { row(parent, role: NSLocalizedString("上级会话", comment: "")) }
             ForEach(connections.branches) { row($0, role: NSLocalizedString("分支", comment: "")) }
-            ForEach(connections.subtasks) { row($0, role: NSLocalizedString("子任务 · 只读", comment: "")) }
+            ForEach(chat.tasks) { task in
+                if let child = connections.subtasks.first(where: { $0.conversation == task.id }) {
+                    row(child, role: task.status)
+                } else {
+                    HStack {
+                        if task.active { ProgressView().controlSize(.small) }
+                        Text(verbatim: task.status).font(.callout)
+                        Spacer()
+                        Text(verbatim: task.id).font(.caption.monospaced()).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                }
+            }
+            ForEach(connections.subtasks.filter { child in !chat.tasks.contains { $0.id == child.conversation } }) {
+                row($0, role: NSLocalizedString("子任务 · 只读", comment: ""))
+            }
             if let failure {
                 Text(verbatim: failure).foregroundStyle(.secondary)
-            } else if connections.isEmpty && !loading {
+            } else if connections.isEmpty && chat.tasks.isEmpty && !loading {
                 Text("已加载的历史中没有关联会话。").foregroundStyle(.secondary)
             }
             if loading { ProgressView() }
@@ -32,7 +47,8 @@ struct RelatedSessions: View {
     private func row(_ entry: RemoteEntry, role: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(verbatim: role).font(.caption).foregroundStyle(.secondary).padding(.leading, 10)
-            SessionEntryRow(entry: entry, title: space.displayTitle(entry), open: {
+            SessionEntryRow(entry: entry, title: space.displayTitle(entry),
+                            avatar: space.avatars.getOrNull(space.avatarKey(entry), tool: entry.tool), open: {
                 chat.panel = nil
                 space.select(entry)
             })
@@ -62,6 +78,21 @@ struct RelatedSessions: View {
             page = next == page ? "" : next
         } catch {
             if !Task.isCancelled && chat.conversation == conversation { failure = error.localizedDescription }
+        }
+    }
+}
+
+
+private extension SessionTask {
+    var status: String {
+        switch state {
+        case "starting": NSLocalizedString("正在启动", comment: "")
+        case "running": NSLocalizedString("正在处理", comment: "")
+        case "dispatched": NSLocalizedString("已分派", comment: "")
+        case "completed": NSLocalizedString("已完成", comment: "")
+        case "stopped": NSLocalizedString("已停止", comment: "")
+        case "failed": NSLocalizedString("执行出错", comment: "")
+        default: NSLocalizedString("上次记录", comment: "")
         }
     }
 }

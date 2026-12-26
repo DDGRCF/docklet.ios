@@ -42,7 +42,9 @@ import Foundation
 @main struct MediaContract {
     @MainActor static func main() async throws {
         let channel = MediaChannel()
-        let chat = RemoteChat(entry: RemoteEntry(["id": "s", "tool": "test", "backend": 3]), link: channel)
+        let downloads = VerifiedDownloads()
+        let chat = RemoteChat(entry: RemoteEntry(["id": "s", "tool": "test", "backend": 3]), link: channel,
+                              downloads: downloads)
         await chat.load(channel)
         chat.draft = "看这张图"
         let data = Data(repeating: 42, count: 1024 * 1024 + 1)
@@ -96,6 +98,16 @@ import Foundation
         chat.clearPreview()
         precondition(!FileManager.default.fileExists(atPath: url.path))
         precondition(records.count == 1 && records[0].size == data.count && records[0].name == "test.png")
+        let other = MediaCache(downloads: downloads)
+        let copy = try await other.read("m", expected: inline.hash, limit: data.count, channel: channel)
+        precondition(copy.data == data && channel.reads == before)
+        precondition(downloads.lookup("m", hash: Data(), limit: data.count) == nil)
+        precondition(downloads.lookup("m", hash: Data([0]), limit: data.count) == nil)
+        precondition(downloads.lookup("m", hash: inline.hash, limit: data.count - 1) == nil)
+        precondition(downloads.lookup("another", hash: inline.hash, limit: data.count) == nil)
+        precondition(VerifiedDownloads().lookup("m", hash: inline.hash, limit: data.count) == nil)
+        downloads.clear()
+        precondition(downloads.lookup("m", hash: inline.hash, limit: data.count) == nil)
         chat.download("m", name: "test.png", expected: records[0].hash, reload: true)
         while chat.busy { await Task.yield() }
         precondition(channel.reads == before + 2 && records.count == 2 && chat.preview != nil)

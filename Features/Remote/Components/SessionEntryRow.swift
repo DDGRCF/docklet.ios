@@ -21,12 +21,18 @@ struct SessionEntryRow: View {
         HStack(spacing: 8) {
             Button(action: open) {
                 HStack(spacing: 10) {
-                    AgentIconOrAvatar(tool: entry.tool, identity: avatar, iconSize: 22, avatarSize: 28, phase: avatarPhase)
-                        .frame(width: avatar == nil ? 24 : 28)
+                    AgentIconOrAvatar(tool: entry.tool, identity: avatar, iconSize: 24, avatarSize: 36,
+                                      phase: entry.sessionID.isEmpty ? "still" : avatarPhase, badge: true)
+                        .frame(width: 36, height: 36)
+                        .background(avatar == nil ? SidekickStyle.accent.opacity(0.065) : Color.clear,
+                                    in: .rect(cornerRadius: 11))
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 5) {
                             Text(verbatim: title).font(.headline)
-                            if entry.terminal || entry.sourceKey != nil {
+                            if entry.isDesktop {
+                                Image(systemName: "desktopcomputer").font(.caption)
+                                    .foregroundStyle(SidekickStyle.accent).accessibilityLabel("已接管桌面会话")
+                            } else if entry.terminal || entry.sourceKey != nil {
                                 Image(systemName: symbol).font(.caption).foregroundStyle(.secondary)
                                     .accessibilityLabel(entry.terminal ? NSLocalizedString("终端", comment: "") : entry.relation == 1 ? NSLocalizedString("子任务", comment: "") : NSLocalizedString("分支", comment: ""))
                             }
@@ -38,7 +44,12 @@ struct SessionEntryRow: View {
                                 if detail.folder { Image(systemName: "folder").font(.footnote).accessibilityHidden(true) }
                                 Text(verbatim: detail.text)
                             } else {
-                                Text(verbatim: liveDetail).truncationMode(.middle)
+                                Text(verbatim: liveDetail)
+                                    .truncationMode(entry.displayPreview.isEmpty ? .middle : .tail)
+                                if !entry.tasks.isEmpty {
+                                    Spacer(minLength: 2)
+                                    SessionTaskCount(tasks: entry.tasks).layoutPriority(1)
+                                }
                             }
                         }
                         .font(.subheadline).foregroundStyle(.secondary)
@@ -51,7 +62,7 @@ struct SessionEntryRow: View {
                 .frame(minHeight: 48).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityValue(Text(verbatim: entry.sessionID.isEmpty ? entry.tool : ""))
+            .accessibilityValue(Text(verbatim: entry.sessionID.isEmpty || avatar != nil ? entry.tool : ""))
             .accessibilityIdentifier("open-" + entry.id)
             if relatedCount > 0, let openRelated {
                 Button(action: openRelated) { metadata(time) }
@@ -62,14 +73,15 @@ struct SessionEntryRow: View {
             }
         }
         .padding(.horizontal, 10).padding(.vertical, 9)
-        .background(selected ? SidekickStyle.surface : Color.clear, in: .rect(cornerRadius: 14))
-        .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(selected ? SidekickStyle.rule : .clear) }
+        .background(selected ? SidekickStyle.prompt : Color.clear, in: .rect(cornerRadius: 14))
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var liveDetail: String {
         let folder = entry.folder ?? ""
         let description = entry.displayPreview.isEmpty || entry.displayPreview == title ? folder : entry.displayPreview
-        let detail = [entry.tool, description].filter { !$0.isEmpty && $0 != title }.joined(separator: " · ")
+        let name = avatar?.name ?? entry.tool
+        let detail = [name, description].filter { !$0.isEmpty && $0 != title }.joined(separator: " · ")
         return detail.isEmpty ? NSLocalizedString("暂无消息预览", comment: "") : detail
     }
 
@@ -98,6 +110,28 @@ struct SessionEntryRow: View {
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         .frame(minWidth: 48, minHeight: 48, alignment: .trailing)
         .fixedSize(horizontal: true, vertical: false).contentShape(Rectangle())
+    }
+}
+
+struct SessionTaskCount: View {
+    let tasks: [SessionTask]
+
+    var body: some View {
+        let running = tasks.filter(\.active).count
+        let tint = running > 0 ? SidekickStyle.accent : Color.secondary
+        HStack(spacing: 4) {
+            Image(systemName: "list.bullet.indent")
+            Text(verbatim: running > 0 ? "\(running)/\(tasks.count)" : String(tasks.count))
+                .monospacedDigit()
+        }
+        .font(.caption.weight(.medium))
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+        .foregroundStyle(tint).fixedSize()
+        .padding(.horizontal, 7).padding(.vertical, 3)
+        .background(tint.opacity(0.09), in: Capsule())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: String(format: NSLocalizedString("子任务 %1$@ 项，%2$@ 项执行中", comment: ""),
+                                                  String(tasks.count), String(running))))
     }
 }
 

@@ -7,6 +7,8 @@ import Foundation
     var calls: [String] = []
     var failInput = true
     var sentText = ""
+    var delivery = ""
+    var cursor = ""
     var settings: Fields = ["session_id": "s", "model": "test", "context_usage": ["percent": 15]]
     var change: ((Fields) -> Fields)?
 
@@ -27,6 +29,7 @@ import Foundation
                 "data": Data([27, 91, 51, 49, 109, 228]).base64EncodedString(),
                 "cols": 80, "rows": 24, "reset": true] as Fields])
         case "subscribe":
+            cursor = body.string("after_seq")
             precondition(body["streams"] as? [Int] == [1, 3])
             dispatch(["session_id": "s", "event_seq": "1", "draft": ["active": true, "text": "生成中"]])
         case "get_messages":
@@ -41,6 +44,7 @@ import Foundation
         case "input":
             precondition(body.flag("submit") && body.string("session_id") == "s")
             sentText = body.string("text")
+            delivery = body.string("delivery")
             if failInput { throw LinkError.timeout }
         case "respond_runtime_request":
             precondition(body.object("approval").string("feedback") == "暂缓")
@@ -178,9 +182,30 @@ import Foundation
         chat.leave()
     }
 
+    @MainActor private static func checkPendingConversation() async {
+        let channel = TestChannel()
+        let entry = RemoteEntry(["id": "s", "tool": "test", "conversation": ["id": "_pending_s"]])
+        let chat = RemoteChat(entry: entry, link: channel)
+        var bindings = [String]()
+        chat.conversationChanged = { bindings.append($0) }
+        await chat.load(channel)
+        precondition(!channel.calls.contains("get_messages") && chat.conversation.isEmpty)
+        for id in ["_pending_s", "a", "other"] {
+            channel.dispatch(["session_id": "s", "message": [
+                "conversation_id": id, "seq": "1", "role": 1, "id": id,
+                "parts": [["text": ["text": id]]]] as Fields])
+        }
+        precondition(bindings == ["a"] && chat.timeline.messages.map(\.id) == ["1/a"])
+        precondition(chat.timeline.lastEvent == 1)
+        chat.leave()
+    }
+
     @MainActor static func main() async {
+        do { try await workstationContract() } catch { fatalError("Workstation contract failed: \(error)") }
+        conversationTranscriptContract()
         await checkTerminalTabs()
         await checkPTY()
+        await checkPendingConversation()
         checkHistory()
         let channel = TestChannel()
         let row: Fields = ["id": "s", "conversation": ["id": "a"], "tool": "test", "backend": 3]
@@ -198,18 +223,41 @@ import Foundation
         chat.send()
         while chat.busy { await Task.yield() }
         precondition(channel.calls.filter { $0 == "input" }.count == 1 && channel.sentText == "> 原文\n\n继续")
-        precondition(chat.draft == "继续" && chat.error != nil)
+        precondition(chat.draft == "继续" && chat.error != nil && channel.delivery.isEmpty && channel.cursor == "0")
         chat.flushDraft()
         precondition(saved == "继续")
         chat.disconnect()
         let next = TestChannel()
         next.failInput = false
+        next.settings["supports_steer"] = true
+        next.settings["is_running"] = true
+        chat.deliverySupported = true
         await chat.load(next)
         old?(["session_id": "s", "event_seq": "8", "closed": Fields()])
         precondition(chat.canWrite && !next.calls.contains("input"))
         chat.send()
         while chat.busy { await Task.yield() }
         precondition(chat.draft.isEmpty && chat.quote == nil && saved == "")
+        precondition(next.delivery == "steer" && next.cursor == "1" && !next.calls.contains("get_messages"))
+        chat.draft = "next"
+        chat.send(queue: true)
+        while chat.busy { await Task.yield() }
+        precondition(next.delivery == "queue" && chat.queuedCount == 1)
+        next.dispatch(["session_id": "s", "message": ["seq": "2", "id": "m", "role": 1,
+            "parts": [["text": ["text": "next"]]]] as Fields])
+        precondition(chat.queuedCount == 0)
+        let update: Fields = ["id": "s", "tool": "test", "tasks": [["id": "t", "state": "running"], ["id": "t", "state": "failed"]]]
+        next.dispatch(["session_id": "s", "updated": update])
+        precondition(chat.tasks.count == 1 && chat.tasks[0].active)
+        next.dispatch(["session_id": "s", "updated": ["id": "s", "tool": "test"]])
+        precondition(chat.tasks.isEmpty)
+        var learned = [String]()
+        chat.toolSucceeded = { learned.append($0) }
+        let parts: [Fields] = [["tool_call": ["call_id": "id", "name": "read"]], ["tool_result": ["call_id": "id"]]]
+        for seq in 3...4 {
+            next.dispatch(["session_id": "s", "message": ["seq": String(seq), "role": 4, "parts": parts] as Fields])
+        }
+        precondition(learned == ["read"])
         chat.progress = FileTransfer(name: "attachment", uploading: true)
         chat.cancelTransfer()
         do {
@@ -228,12 +276,18 @@ import Foundation
         while chat.busy { await Task.yield() }
         precondition(!next.calls.contains("respond_runtime_request") && chat.receipt == nil)
         chat.draft = "未发送，保留"
+        next.dispatch(["session_id": "s", "runtime_request": ["request_id": "question", "kind": 2,
+                       "detail": #"{"isBlocking":false}"#] as Fields])
+        precondition(!chat.inputBlocked)
+        next.dispatch(["session_id": "s", "runtime_request": ["request_id": "question", "kind": 2,
+                       "detail": #"{"isBlocking":true}"#] as Fields])
+        precondition(chat.inputBlocked)
         next.dispatch(["session_id": "s", "event_seq": "4", "runtime_request": ["request_id": "question", "kind": 2]])
         chat.panel = .request
         next.dispatch(["session_id": "s", "event_seq": "5", "runtime_request": ["request_id": "fresh", "kind": 1]])
         precondition(chat.panel == .request && chat.requests.count == 2)
         next.dispatch(["session_id": "s", "event_seq": "6", "runtime_request": ["request_id": "question", "kind": 2, "resolved": true]])
-        precondition(chat.panel == nil && chat.requests.count == 1)
+        precondition(chat.panel == nil && chat.requests.count == 1 && chat.inputBlocked)
         for _ in 0..<2 { chat.reply(to: "fresh", response: ["approval": ["decision": "deny", "feedback": "暂缓"]], confirmation: "拒绝") }
         while chat.busy { await Task.yield() }
         precondition(next.calls.filter { $0 == "respond_runtime_request" }.count == 1 && chat.requests.isEmpty)

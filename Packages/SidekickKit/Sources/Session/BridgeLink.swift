@@ -69,7 +69,8 @@ final class BridgeLink: ChatChannel {
         }
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
         let hello = try await call("hello", ["agent": "sidekick-ios/" + version,
-            "capabilities": ["chat_identity_v2", "terminal", "history", "native_pty_v1"]], "hello")
+            "capabilities": ["chat_identity_v2", "terminal", "history", "native_pty_v1",
+                             "desktop_sessions_v1", "agent_group_v1", "input_delivery_v1"]], "hello")
         guard (hello["capabilities"] as? [String])?.contains("chat_identity_v2") == true else { throw LinkError.handshake }
         heartbeat = Task { [weak self, socket] in
             do {
@@ -110,7 +111,10 @@ final class BridgeLink: ChatChannel {
             if writer == nil { writer = Task { [weak self] in await self?.drain() } }
         }
         let value = try Self.fields(reply)
-        if let error = value["error"] as? Fields { throw LinkError.rejected(error.string("message")) }
+        if let error = value["error"] as? Fields {
+            if kind == "agent_group" { throw GroupRequestError(code: error.number("code")) }
+            throw LinkError.rejected(error.string("message"))
+        }
         guard let result = value[response] as? Fields else { throw LinkError.invalid }
         return result
     }

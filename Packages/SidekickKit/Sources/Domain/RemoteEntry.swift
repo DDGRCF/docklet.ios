@@ -1,7 +1,24 @@
 import Foundation
 
+struct SessionTask: Hashable, Identifiable {
+    let id, state: String
+    var active: Bool { ["starting", "running", "dispatched"].contains(state) }
+
+    static func snapshot(_ rows: [Fields]) -> [SessionTask] {
+        var seen = Set<String>()
+        return rows.prefix(64).compactMap {
+            let id = $0.string("id"), state = $0.string("state")
+            guard !id.isEmpty, id.utf8.count <= 512, seen.insert(id).inserted else { return nil }
+            let allowed = ["starting", "running", "dispatched", "completed", "failed", "stopped"]
+            return SessionTask(id: id, state: allowed.contains(state) ? state : "previous")
+        }
+    }
+}
+
 struct RemoteEntry: Identifiable, Hashable {
-    let sessionID, tool, cwd, title, preview: String
+    let sessionID, tool, cwd, title, preview, instance: String
+    let tasks: [SessionTask]
+    var isDesktop: Bool { sessionID.hasPrefix("desktop:") }
     var conversation: String
     let backend, relation, activity: Int
     let resumable: Bool
@@ -42,6 +59,8 @@ struct RemoteEntry: Identifiable, Hashable {
     }
 
     init(_ row: Fields, history: Bool = false) {
+        instance = row.string("instance_id")
+        tasks = history ? [] : SessionTask.snapshot(row.rows("tasks"))
         liveID = history ? row.string("session_id") : row.string("id")
         sessionID = history ? "" : liveID
         conversation = row.object("conversation").string("id")

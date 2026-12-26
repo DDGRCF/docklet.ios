@@ -17,6 +17,8 @@ struct RemoteFixtureView: View {
 }
 
 @MainActor private final class FixtureChannel: ChatChannel {
+    private let groups = GroupFixture()
+    private var attached = false
     var listeners: [String: (Fields) -> Void] = [:]
     private lazy var illustration: Data = {
         let format = UIGraphicsImageRendererFormat()
@@ -50,10 +52,16 @@ struct RemoteFixtureView: View {
             arrow?.draw(in: CGRect(x: 262, y: 70, width: 20, height: 17))
         }
     }()
+    private let testQueue = ProcessInfo.processInfo.arguments.contains("-test-queue")
+    private var desktopEntry: Fields {
+        ["id": "desktop:test", "tool": "pi", "backend": 1, "title": "Desktop sample", "cwd": "/workspace/example"]
+    }
+
     private var model = "standard"
     private var level = "medium"
     private var config: Fields {
         ["session_id": "fixture", "model": model, "thinking_level": level, "context_usage": ["percent": 18],
+         "is_running": testQueue, "supports_steer": testQueue,
          "available_models": [["id": "standard", "name": NSLocalizedString("标准模型", comment: ""), "provider": "Codex"],
                               ["id": "fast", "name": NSLocalizedString("快速模型", comment: ""), "provider": "Codex"]],
          "available_thinking_levels": ["low", "medium", "high"],
@@ -63,6 +71,17 @@ struct RemoteFixtureView: View {
 
     func call(_ kind: String, _ body: Fields, _ response: String) async throws -> Fields {
         switch kind {
+        case "agent_group": return try groups.call(body)
+        case "desktop_sessions":
+            let offer: Fields = ["token": "ticket", "mode": "attach", "entry": [
+                "tool": "pi", "title": "Desktop sample", "cwd": "/workspace/example", "conversation": ["id": "thread"]] as Fields]
+            if body.string("action") == "scan" { return ["candidates": attached ? [] : [offer]] }
+            guard body.string("token") == "ticket", body.string("action") == "claim" else { throw LinkError.invalid }
+            attached = true
+            return ["session": desktopEntry]
+        case "stop_session" where body.string("session_id") == "desktop:test":
+            attached = false
+            return [:]
         case "list_sessions":
             let session: Fields = ["id": "fixture", "tool": "Codex", "cwd": "/workspace/Docklet",
                 "title": NSLocalizedString("侧栏在窄屏下的行为", comment: ""), "backend": 3, "activity": 3,
@@ -72,6 +91,7 @@ struct RemoteFixtureView: View {
                 let term: Fields = ["id": "term", "tool": "shell", "backend": 1, "cwd": "/workspace/Docklet"]
                 return ["sessions": [term, session]]
             }
+            if attached { return ["sessions": [session, desktopEntry]] }
             return ["sessions": [session]]
         case "list_history":
             let now = Int(Date().timeIntervalSince1970 * 1000)
@@ -97,6 +117,15 @@ struct RemoteFixtureView: View {
                       "pty_output": ["data": data.base64EncodedString(), "cols": 80, "rows": 24, "reset": true] as Fields])
             return [:]
         case "pty_resize", "pty_write": return [:]
+        case "subscribe" where testQueue:
+            dispatch(["session_id": "fixture", "event_seq": "1", "draft": ["active": true, "revision": "1"] as Fields])
+            return [:]
+        case "input" where testQueue:
+            let expected = ["101": "steer", "202": "queue"]
+            guard body.flag("submit"), expected[body.string("text")] == body.string("delivery") else {
+                throw LinkError.invalid
+            }
+            return [:]
         case "subscribe":
             let request: Fields = ["kind": 1, "request_id": "req", "title": NSLocalizedString("运行测试需要确认", comment: ""),
                 "detail": NSLocalizedString("在 Docklet 工作区执行本地测试。", comment: ""), "approval_options": [

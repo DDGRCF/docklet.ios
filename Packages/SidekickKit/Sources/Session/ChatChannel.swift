@@ -1,5 +1,9 @@
 import Foundation
 
+struct GroupRequestError: Error {
+    let code: Int
+}
+
 enum LinkError: LocalizedError {
     case offline, handshake, invalid, timeout, rejected(String), limit
     var errorDescription: String? {

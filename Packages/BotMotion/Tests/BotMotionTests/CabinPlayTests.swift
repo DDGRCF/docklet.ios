@@ -3,17 +3,19 @@ import XCTest
 
 final class CabinPlayTests: XCTestCase {
     func testCatalogAndSavedSlots() {
-        XCTAssertEqual(CabinCatalog.groups.map(\.count), [3,3,3,3])
+        XCTAssertEqual(CabinCatalog.groups.map(\.count), [9,9,9,9])
         let slots = CabinCatalog.groups.flatMap { $0 }
-        XCTAssertEqual(Set(slots).count,12)
+        XCTAssertEqual(slots, Array(0..<36))
         XCTAssertTrue(slots.allSatisfy(CabinCatalog.valid))
-        XCTAssertEqual(slots.filter(CabinCatalog.usesAtlas).count, 9)
-        XCTAssertEqual(Set(slots.map(CabinCatalog.name)).count, 12)
+        XCTAssertEqual(Set(slots.map(CabinCatalog.name)).count, 36)
         XCTAssertEqual(CabinCatalog.background(31), 0xFFE2F4DF)
         XCTAssertEqual(CabinCatalog.background(4), PixelStack.character(slot: 4).bgArgb)
         XCTAssertTrue(CabinCatalog.valid(1))
         XCTAssertFalse(CabinCatalog.valid(6000))
-        XCTAssertEqual(CabinCatalog.name(36), "sprout")
+        XCTAssertEqual(CabinCatalog.restored(36), 18)
+        XCTAssertEqual(CabinCatalog.name(36), "cube_bot")
+        XCTAssertNil(CabinCatalog.restored(37))
+        XCTAssertEqual(CabinCatalog.visible(CabinCatalog.groups[1], selected: 17, expanded: false), [9,10,17])
     }
 
     func testHandsAndBodyHaveSeparateReactions() {

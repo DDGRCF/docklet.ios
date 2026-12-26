@@ -2,16 +2,35 @@ import SwiftUI
 import PhotosUI
 import QuickLook
 
-@MainActor enum GroupMedia {
-    static func upload(_ files: [PreviewFile], room: String, link: any ChatChannel,
-                       current: @MainActor () -> (any ChatChannel)?) async throws -> [String] {
+/// 每份 PreviewFile 持有只读私有副本。仅在同一群、同一副本、暂存期内复用上传回执。
+@MainActor final class GroupMedia {
+    struct Receipt {
+        let room: String
+        let key: String
+        let expires: ContinuousClock.Instant
+    }
+    private var receipts: [UUID: Receipt] = [:]
+
+    func reset() { receipts.removeAll() }
+
+    func retain(_ ids: [UUID]) { receipts = receipts.filter { ids.contains($0.key) } }
+
+    func upload(_ files: [PreviewFile], room: String, link: any ChatChannel,
+                current: @MainActor () -> (any ChatChannel)?) async throws -> [String] {
         guard (1...6).contains(files.count) else { throw LinkError.limit }
         var keys: [String] = []
         for file in files {
+            try Task.checkCancellation()
+            guard current() === link else { throw LinkError.offline }
+            if let receipt = receipts[file.id], receipt.room == room, receipt.expires > .now {
+                keys.append(receipt.key)
+                continue
+            }
             let bytes = try await Task.detached(priority: .userInitiated) { try Data(contentsOf: file.url) }.value
             let (key, _) = try await MediaCache.upload(bytes, name: file.name, to: .group(room), channel: link) {
                 guard current() === link else { throw LinkError.offline }
             } progress: { _, _ in }
+            receipts[file.id] = Receipt(room: room, key: key, expires: .now.advanced(by: .seconds(540)))
             keys.append(key)
         }
         return keys

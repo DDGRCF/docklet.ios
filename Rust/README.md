@@ -10,4 +10,4 @@ src/noise/{session,chunk}.rs 来自 DDGRCF/sidekick.server 的 8dde2827c4d404138
 | --- | --- |
 | src/noise/chunk.rs | 6f7b3b7ceecbfcb85fed823d9f98c6e96b01a3c22676d5a1a780097236a5e823 |
 | src/noise/session.rs | 699dbd232d9cb96fb02cd1ec5dfb252388be10265f03bd9b07df34db4d4ec8a4 |
-| proto/remote.proto | 734e6d84b95cfcbd6979ec736fa49c9b87bfdd6fab3f333264652eba6e116942 |
+| proto/remote.proto | 85b432af5f13ea2825d253f85090f8f28a0ba6981a601611ebf2df2ace583e41 |
