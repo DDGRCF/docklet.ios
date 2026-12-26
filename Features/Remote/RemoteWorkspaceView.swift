@@ -8,6 +8,7 @@ struct RemoteWorkspaceView: View {
     @State private var query = ""
     @State private var selectedGroup: HistoryGroup?
     @State private var creating = false
+    @State private var showingAgentGroups = false
     @State private var column: NavigationSplitViewColumn = .sidebar
     @AppStorage("remote.stars") private var stars = DemoSessionIDs()
     @AppStorage("remote.archive") private var archive = DemoSessionIDs()
@@ -106,12 +107,21 @@ struct RemoteWorkspaceView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("断开工作站", systemImage: "xmark") { dismiss() }
                 }
+                if space.capabilities.contains("agent_group_v1") {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button("Agent 群聊", systemImage: "person.3") { showingAgentGroups = true }
+                            .disabled(space.link == nil)
+                    }
+                }
                 ToolbarItem(placement: .primaryAction) {
                     Button("新建会话", systemImage: "square.and.pencil") { creating = true }
                         .disabled(space.link == nil)
                 }
             }
             .sheet(item: $selectedGroup) { group in relatedSheet(group) }
+            .sheet(isPresented: $showingAgentGroups) {
+                AgentGroupsView { space.link }
+            }
             .sheet(isPresented: $creating) { NewSession(space: space) }
             .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 410)
         } detail: {

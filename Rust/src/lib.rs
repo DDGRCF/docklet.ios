@@ -201,6 +201,18 @@ mod tests {
     }
 
     #[test]
+    fn agent_group_round_trip() -> Result<(), WireFailure> {
+        for frame in [
+            json!({"version":3,"id":"4","agent_group":{"action":"send","group_id":"group-0000001","text":"hello","mentions":["pi"],"request_id":"request-000001","revision":"1"}}),
+            json!({"version":3,"reply_to":"4","agent_group_resp":{"group":{"id":"group-0000001","members":["pi","codex"],"revision":"2","posts":[{"seq":"1","author":"human","kind":"question","text":"hello","topic_seq":"1"}]}}}),
+        ] {
+            let wire = encode(&frame.to_string())?;
+            assert_eq!(serde_json::from_str::<Value>(&decode(&wire)?).unwrap(), frame);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rig_request_and_snapshot_round_trip() -> Result<(), WireFailure> {
         for frame in [
             json!({"version":3,"id":"5","rig":{"cwd":"/test","action":"send","mode":"auto","skill":"example","tool_policy":"read"}}),
