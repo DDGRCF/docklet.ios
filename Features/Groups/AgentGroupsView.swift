@@ -1,6 +1,6 @@
 import SwiftUI
 
-private func stageName(_ value: String) -> String {
+func groupStageName(_ value: String) -> String {
     switch value {
     case "answer": NSLocalizedString("独立回答", comment: "")
     case "review": NSLocalizedString("互相评议", comment: "")
@@ -21,7 +21,7 @@ struct AgentGroupsView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                if client.busy { ProgressView().controlSize(.small) }
+                if client.busy && client.room == nil { ProgressView().controlSize(.small) }
                 if client.offline { Text("暂时无法同步群聊，正在重试。").foregroundStyle(.secondary) }
                 if client.failed { Text("操作未确认，请先核对群记录再重试。").foregroundStyle(.red) }
                 if !client.loaded {
@@ -48,13 +48,14 @@ struct AgentGroupsView: View {
                                         .font(.subheadline).foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                Text(stageName(room.stage)).font(.caption)
+                                Text(groupStageName(room.stage)).font(.caption)
                                 Image(systemName: "chevron.right").foregroundStyle(.secondary)
                             }
                         }.buttonStyle(.plain)
                     }
                 }
             }
+            .background(SidekickStyle.paper)
             .navigationTitle(client.room?.name ?? NSLocalizedString("Agent 群聊", comment: ""))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -154,89 +155,37 @@ private struct GroupChat: View {
     let room: AgentRoom
     let busy: Bool
     let submit: @MainActor (Fields) async -> Bool
-    @State private var text = ""
-    @State private var selected: Set<String> = []
-    @State private var discuss = true
-    @State private var requestID = UUID().uuidString
-
-    private var targets: [String]? { room.targets(text, selected: selected) }
-    private var count: Int { targets?.isEmpty == false ? targets?.count ?? 0 : room.members.count }
-    private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-    private func send() {
-        guard let targets else { return }
-        let command: Fields = ["action": "send", "group_id": room.id, "revision": String(room.revision),
-                               "request_id": requestID, "text": trimmed, "mentions": targets, "brief": !discuss]
-        Task {
-            if await submit(command) {
-                text = ""
-                selected = []
-                requestID = UUID().uuidString
-            }
-        }
-    }
 
     var body: some View {
         ScrollViewReader { scroll in
             ScrollView {
-                LazyVStack(spacing: 18) {
-                    if room.posts.isEmpty { Text("发一个目标，让成员各自回答。").foregroundStyle(.secondary) }
+                LazyVStack(alignment: .leading, spacing: 22) {
+                    if room.posts.isEmpty {
+                        VStack(spacing: 12) {
+                            HStack(spacing: 8) {
+                                ForEach(room.members, id: \.self) { member in
+                                    AgentIcon(tool: member, size: 23)
+                                        .frame(width: 44, height: 44)
+                                        .background(SidekickStyle.surface, in: Circle())
+                                        .overlay(Circle().strokeBorder(SidekickStyle.rule))
+                                }
+                            }
+                            Text(room.members.map { $0.capitalized }.joined(separator: " · ")).font(.headline)
+                            Text("发一个目标，让成员各自回答。").font(.subheadline).foregroundStyle(.secondary)
+                        }.frame(maxWidth: .infinity).padding(.vertical, 48)
+                    }
                     ForEach(room.posts) { post in GroupPostView(post: post).id(post.id) }
-                }.padding()
+                }
+                .padding(16)
+                .frame(maxWidth: SidekickStyle.readingWidth)
+                .frame(maxWidth: .infinity)
             }
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: room.posts.last?.id, initial: true) { _, last in
                 if let last { scroll.scrollTo(last, anchor: .bottom) }
             }
         }
-        Divider()
-        VStack(spacing: 8) {
-            if room.stage != "idle" {
-                HStack {
-                    Text(stageName(room.stage)).font(.caption).foregroundStyle(.secondary)
-                    Spacer()
-                    if !room.run.isEmpty {
-                        Button("停止讨论", role: .destructive) {
-                            let command: Fields = ["action": "stop", "group_id": room.id, "request_id": room.run]
-                            Task { _ = await submit(command) }
-                        }
-                    }
-                }
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack {
-                    ForEach(room.members, id: \.self) { member in
-                        Button {
-                            if !selected.insert(member).inserted { selected.remove(member) }
-                        } label: {
-                            HStack {
-                                if selected.contains(member) { Image(systemName: "checkmark") }
-                                Text("@" + member.capitalized)
-                            }
-                        }.buttonStyle(.bordered).controlSize(.small)
-                    }
-                }
-            }
-            if targets == nil { Text("请检查 @ 成员名称").foregroundStyle(.red) }
-            if count > 1 {
-                Toggle(isOn: $discuss) {
-                    Text("自动评议与汇总")
-                    Text(String(format: NSLocalizedString("最多 %lld 次调用", comment: ""), discuss ? count * 2 + 1 : count))
-                }.font(.caption)
-            }
-            HStack {
-                TextField(targets?.isEmpty == false ? NSLocalizedString("发给选中的成员，群内可见", comment: "") : NSLocalizedString("向全员提问，或点选 @ 成员", comment: ""), text: $text, axis: .vertical)
-                    .lineLimit(1...4).textFieldStyle(.roundedBorder)
-                Button("发送到群聊", systemImage: "arrow.up.circle.fill", action: send)
-                    .labelStyle(.iconOnly).font(.title)
-                    .disabled(!room.run.isEmpty || targets == nil || !(1...8192).contains(trimmed.utf8.count))
-            }
-        }
-        .padding().disabled(busy)
-        .onChange(of: room.members) { selected = [] }
-        .onChange(of: text) { requestID = UUID().uuidString }
-        .onChange(of: selected) { requestID = UUID().uuidString }
-        .onChange(of: discuss) { requestID = UUID().uuidString }
+        GroupComposer(room: room, busy: busy, submit: submit)
     }
 }
 
@@ -244,22 +193,39 @@ private struct GroupPostView: View {
     let post: GroupMessage
 
     var body: some View {
-        let user = post.kind == "question"
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(user ? NSLocalizedString("你", comment: "") : post.author.capitalized).bold()
-                Text(stageName(post.kind) + " #" + String(post.id)).foregroundStyle(.secondary)
-            }.font(.subheadline)
-            if !post.mentions.isEmpty {
-                Text(post.mentions.map { "@" + $0.capitalized }.joined(separator: " ")).foregroundStyle(.tint)
+        if post.kind == "question" {
+            VStack(alignment: .leading, spacing: 5) {
+                if !post.mentions.isEmpty {
+                    Text(post.mentions.map { "@" + $0.capitalized }.joined(separator: "  "))
+                        .font(.caption.weight(.medium)).foregroundStyle(SidekickStyle.accent)
+                }
+                Text(verbatim: post.text).textSelection(.enabled)
             }
-            if post.kind == "error" {
-                Text(post.text == "timeout" ? NSLocalizedString("等待回答超时", comment: "") : NSLocalizedString("未收到有效回答", comment: ""))
-                    .foregroundStyle(.red)
-            } else {
-                Text(post.text).textSelection(.enabled)
+            .padding(.horizontal, 16).padding(.vertical, 11)
+            .background(SidekickStyle.prompt, in: .rect(cornerRadius: 21))
+            .padding(.leading, 40)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    AgentIcon(tool: post.author, size: 23)
+                    Text(verbatim: post.author.capitalized).font(.subheadline.weight(.semibold))
+                    if post.kind != "error" {
+                        let tint = post.kind == "summary" ? SidekickStyle.accent : Color.secondary
+                        Text(groupStageName(post.kind)).font(.caption.weight(.medium))
+                            .foregroundStyle(tint).padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(tint.opacity(0.10), in: Capsule())
+                    }
+                    Spacer(minLength: 0)
+                    Text("#" + String(post.id)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                if post.kind == "error" {
+                    Text(post.text == "timeout" ? NSLocalizedString("等待回答超时", comment: "") : NSLocalizedString("未收到有效回答", comment: ""))
+                        .foregroundStyle(.red)
+                } else {
+                    MessageProse(source: post.text, term: "")
+                }
             }
         }
-        .frame(maxWidth: .infinity, alignment: user ? .trailing : .leading)
     }
 }

@@ -515,7 +515,7 @@
 "未收到有效回答" = "No valid reply";
 "等待回答超时" = "Reply timed out";
 "请检查 @ 成员名称" = "Check the @mention";
-"向全员提问，或点选 @ 成员" = "Ask everyone or select @members";
+"发消息，或 @ 成员" = "Message or @mention";
 "发给选中的成员，群内可见" = "Ask selected members, visible to all";
 "独立回答" = "Independent answers";
 "互相评议" = "Peer review";
@@ -523,7 +523,7 @@
 "讨论中断，未自动重发" = "Interrupted, no automatic replay";
 "已停止讨论" = "Discussion stopped";
 "停止讨论" = "Stop discussion";
-"自动评议与汇总" = "Review and summarize";
+"评议与汇总" = "Peer review & summary";
 "发送到群聊" = "Send to group";
 "你" = "You";
 "发一个目标，让成员各自回答。" = "Share a goal for each member to consider.";
@@ -531,3 +531,5 @@
 "最多 %lld 次调用" = "Up to %lld calls";
 "返回" = "Back";
 "新成员也能看到保留的群记录。" = "New members can also see retained group history.";
+"选择发言成员" = "Choose speakers";
+"群内可见" = "Visible to everyone";
