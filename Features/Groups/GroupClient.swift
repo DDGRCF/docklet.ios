@@ -20,6 +20,19 @@ struct AgentRoom: Identifiable {
     var run: String { fields.string("run_id") }
     var posts: [GroupMessage] { fields.rows("posts").map { GroupMessage(fields: $0) } }
 
+    func avatarKey(_ tool: String) -> String { "\(id)/\(tool)" }
+
+    var typing: [String] {
+        guard !run.isEmpty else { return [] }
+        let turn = posts.filter { $0.fields.string("request_id") == run }
+        guard let question = turn.first(where: { $0.kind == "question" }) else { return [] }
+        let invited = question.mentions.isEmpty ? members : question.mentions
+        if stage == "answer" {
+            return invited.filter { tool in !turn.contains { $0.author == tool } }
+        }
+        return turn.first(where: { $0.kind == "answer" }).map { [$0.author] } ?? []
+    }
+
     // 目标按成员顺序去重。未知成员不能退化成全员广播。
     func targets(_ text: String, selected: Set<String>) -> [String]? {
         var result = selected

@@ -2,6 +2,8 @@ import SwiftUI
 
 struct GroupComposer: View {
     let room: AgentRoom
+    let avatars: AgentIdentities
+    let effects: GroupEffects
     let busy: Bool
     let submit: @MainActor (Fields) async -> Bool
     @State private var text = ""
@@ -17,8 +19,10 @@ struct GroupComposer: View {
         guard let targets else { return }
         let command: Fields = ["action": "send", "group_id": room.id, "revision": String(room.revision),
                                "request_id": requestID, "text": trimmed, "mentions": targets, "brief": !discuss]
+        let recipients = targets.isEmpty ? room.members : targets
         Task {
             if await submit(command) {
+                for member in recipients { effects.controller(member).onSend() }
                 text = ""
                 selected = []
                 picking = false
@@ -39,7 +43,9 @@ struct GroupComposer: View {
             if room.stage != "idle" {
                 HStack(spacing: 8) {
                     if running { ProgressView().controlSize(.mini) }
-                    Text(groupStageName(room.stage)).font(.footnote).foregroundStyle(.secondary)
+                    let names = room.typing.map { room.identity(avatars, $0).name }.joined(separator: "、")
+                    Text(names.isEmpty ? groupStageName(room.stage) : String(format: NSLocalizedString("%@ 正在输入…", comment: ""), names))
+                        .font(.footnote).foregroundStyle(.secondary).lineLimit(1)
                 }.padding(.leading, 8)
             }
             VStack(alignment: .leading, spacing: 0) {
@@ -79,7 +85,13 @@ struct GroupComposer: View {
         .frame(maxWidth: SidekickStyle.readingWidth).frame(maxWidth: .infinity)
         .background(SidekickStyle.paper)
         .onChange(of: room.members) { selected = []; picking = false }
-        .onChange(of: text) { requestID = UUID().uuidString }
+        .onChange(of: text) { before, after in
+            requestID = UUID().uuidString
+            guard !after.isEmpty, let targets else { return }
+            for member in (targets.isEmpty ? room.members : targets) {
+                effects.controller(member).onType(delta: after.count - before.count, text: after, cursor: after.count)
+            }
+        }
         .onChange(of: selected) { requestID = UUID().uuidString }
         .onChange(of: discuss) { requestID = UUID().uuidString }
     }
@@ -103,6 +115,7 @@ struct GroupComposer: View {
                     } label: {
                         HStack(spacing: 4) {
                             if active { Image(systemName: picking ? "checkmark" : "xmark").font(.caption2.bold()) }
+                            GroupPortrait(store: avatars, room: room, tool: member, size: 21)
                             Text(verbatim: "@" + member.capitalized)
                         }
                         .font(.footnote.weight(.medium))
@@ -130,7 +143,7 @@ struct GroupComposer: View {
                     Toggle(isOn: $discuss) {
                         HStack(spacing: 5) {
                             Image(systemName: discuss ? "checkmark" : "bubble.left.and.bubble.right")
-                            Text("评议与汇总")
+                            Text("允许接话")
                         }
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(discuss ? SidekickStyle.accent : Color.secondary)
@@ -139,7 +152,7 @@ struct GroupComposer: View {
                         .overlay(Capsule().strokeBorder(SidekickStyle.rule))
                         .frame(minHeight: 44).contentShape(Rectangle())
                     }.toggleStyle(.button).buttonStyle(.plain)
-                    Text(String(format: NSLocalizedString("最多 %lld 次调用", comment: ""), discuss ? count * 2 + 1 : count))
+                    Text(String(format: NSLocalizedString("最多 %lld 次调用", comment: ""), discuss ? count + 1 : count))
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }

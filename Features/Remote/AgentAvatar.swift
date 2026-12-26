@@ -22,19 +22,21 @@ struct AgentIdentity: Equatable, Sendable {
 /// 未设置时 `getOrNull` 返回 `nil`，调用方保持原有 `AgentIcon` 与工具名称。
 @MainActor @Observable
 final class AgentIdentities {
-    static let defaultsKey = "conversation-avatars"
+    nonisolated static let defaultsKey = "conversation-avatars"
 
     let stationId: String
     private var revision = 0
     private let defaults: UserDefaults
+    private let catalog: String
 
-    init(stationId: String, defaults: UserDefaults = .standard) {
+    init(stationId: String, defaults: UserDefaults = .standard, groupMembers: Bool = false) {
+        self.catalog = groupMembers ? "group-member-avatars" : Self.defaultsKey
         self.stationId = stationId
         self.defaults = defaults
     }
 
     private func storageDict() -> [String: [String: Any]] {
-        defaults.dictionary(forKey: Self.defaultsKey) as? [String: [String: Any]] ?? [:]
+        defaults.dictionary(forKey: catalog) as? [String: [String: Any]] ?? [:]
     }
 
     private func fullKey(_ sessionKey: String) -> String {
@@ -54,7 +56,7 @@ final class AgentIdentities {
     }
 
     func draftOrDefault(_ sessionKey: String, tool: String) -> AgentIdentity {
-        getOrNull(sessionKey, tool: tool) ?? AgentIdentity(tool: tool, portrait: PixelStack.defaultSlot(for: tool), name: tool)
+        getOrNull(sessionKey, tool: tool) ?? AgentIdentity(tool: tool, name: catalog == Self.defaultsKey ? tool : tool.capitalized)
     }
 
     func save(_ sessionKey: String, _ item: AgentIdentity) {
@@ -67,7 +69,7 @@ final class AgentIdentities {
             "name": cleanName.isEmpty ? item.tool : cleanName,
             "bio": String(item.bio.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80)),
         ]
-        defaults.set(dict, forKey: Self.defaultsKey)
+        defaults.set(dict, forKey: catalog)
         revision += 1
     }
 
@@ -76,7 +78,7 @@ final class AgentIdentities {
         guard !trimmed.isEmpty else { return }
         var dict = storageDict()
         dict.removeValue(forKey: fullKey(trimmed))
-        defaults.set(dict, forKey: Self.defaultsKey)
+        defaults.set(dict, forKey: catalog)
         revision += 1
     }
 
@@ -415,7 +417,7 @@ struct AgentAvatarEditor: View {
         self.sessionKey = sessionKey
         self.tool = tool
         let existing = store.getOrNull(sessionKey, tool: tool)
-        _draft = State(initialValue: existing ?? AgentIdentity(tool: tool, portrait: PixelStack.defaultSlot(for: tool), name: tool))
+        _draft = State(initialValue: store.draftOrDefault(sessionKey, tool: tool))
         _hasCustom = State(initialValue: existing != nil)
     }
 

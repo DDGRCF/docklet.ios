@@ -37,6 +37,17 @@ import Foundation
         precondition(room.targets("@小王", selected: []) == nil)
         precondition(room.targets("@Pi、@Codex", selected: []) == ["codex", "pi"])
         precondition(room.targets("@other", selected: []) == nil)
+        var active = link.snapshot
+        active["stage"] = "answer"
+        active["run_id"] = "demo"
+        active["posts"] = [
+            ["request_id": "demo", "kind": "question", "mentions": ["codex", "pi"]] as Fields,
+            ["request_id": "demo", "kind": "answer", "author": "pi"] as Fields
+        ]
+        precondition(AgentRoom(fields: active).typing == ["codex"])
+        active["stage"] = "review"
+        precondition(AgentRoom(fields: active).typing == ["pi"])
+        precondition(room.avatarKey("pi") != room.avatarKey("codex"))
         client.select(room)
         await client.refresh(link)
         precondition(link.requests.last?.string("revision") == "0")

@@ -120,7 +120,7 @@ struct RemoteWorkspaceView: View {
             }
             .sheet(item: $selectedGroup) { group in relatedSheet(group) }
             .sheet(isPresented: $showingAgentGroups) {
-                AgentGroupsView { space.link }
+                AgentGroupsView(stationID: space.avatars.stationId) { space.link }
             }
             .sheet(isPresented: $creating) { NewSession(space: space) }
             .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 410)

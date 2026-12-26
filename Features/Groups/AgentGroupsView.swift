@@ -2,9 +2,7 @@ import SwiftUI
 
 func groupStageName(_ value: String) -> String {
     switch value {
-    case "answer": NSLocalizedString("独立回答", comment: "")
-    case "review": NSLocalizedString("互相评议", comment: "")
-    case "summary": NSLocalizedString("汇总与分工", comment: "")
+    case "answer", "review", "summary": NSLocalizedString("正在输入…", comment: "")
     case "stopped": NSLocalizedString("已停止讨论", comment: "")
     case "interrupted": NSLocalizedString("讨论中断，未自动重发", comment: "")
     default: ""
@@ -14,6 +12,13 @@ func groupStageName(_ value: String) -> String {
 struct AgentGroupsView: View {
     let channel: @MainActor () -> (any ChatChannel)?
     @State private var client = GroupClient()
+    @State private var avatars: AgentIdentities
+
+    init(stationID: String, channel: @escaping @MainActor () -> (any ChatChannel)?) {
+        self.channel = channel
+        _avatars = State(initialValue: AgentIdentities(stationId: stationID, groupMembers: true))
+    }
+
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     @State private var editing = false
@@ -27,7 +32,7 @@ struct AgentGroupsView: View {
                 if !client.loaded {
                     ProgressView()
                 } else if let room = client.room {
-                    GroupChat(room: room, busy: client.busy) { command in
+                    GroupChat(room: room, avatars: avatars, busy: client.busy) { command in
                         await client.submit(channel(), command)
                     }.id(room.id)
                 } else if client.rooms.isEmpty {
@@ -42,9 +47,14 @@ struct AgentGroupsView: View {
                     List(client.rooms) { room in
                         Button { client.select(room) } label: {
                             HStack {
+                                HStack(spacing: -9) {
+                                    ForEach(room.members, id: \.self) { tool in
+                                        GroupPortrait(store: avatars, room: room, tool: tool, size: 32)
+                                    }
+                                }
                                 VStack(alignment: .leading) {
                                     Text(room.name).font(.headline)
-                                    Text(room.members.map { $0.capitalized }.joined(separator: " · "))
+                                    Text(room.members.map { room.identity(avatars, $0).name }.joined(separator: " · "))
                                         .font(.subheadline).foregroundStyle(.secondary)
                                 }
                                 Spacer()
@@ -77,7 +87,7 @@ struct AgentGroupsView: View {
         }
         .interactiveDismissDisabled(client.busy)
         .sheet(isPresented: $editing) {
-            GroupEditor(client: client, channel: channel)
+            GroupEditor(client: client, avatars: avatars, channel: channel)
         }
         .task(id: (client.room?.id ?? "") + String(editing || phase != .active)) {
             guard !editing, phase == .active else { return }
@@ -92,6 +102,7 @@ struct AgentGroupsView: View {
 
 private struct GroupEditor: View {
     let client: GroupClient
+    let avatars: AgentIdentities
     let channel: @MainActor () -> (any ChatChannel)?
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
@@ -103,7 +114,17 @@ private struct GroupEditor: View {
         let body: Fields = ["action": action, "group_id": client.room?.id ?? "",
                             "revision": String(client.room?.revision ?? 0), "request_id": request,
                             "name": name.trimmingCharacters(in: .whitespacesAndNewlines), "members": members]
-        Task { if await client.submit(channel(), body) { dismiss() } }
+        let before = client.room
+        Task {
+            guard await client.submit(channel(), body) else { return }
+            if let before {
+                let remaining = client.room?.members ?? []
+                for tool in before.members where !remaining.contains(tool) {
+                    avatars.clear(before.avatarKey(tool))
+                }
+            }
+            dismiss()
+        }
     }
 
     var body: some View {
@@ -153,8 +174,16 @@ private struct GroupEditor: View {
 
 private struct GroupChat: View {
     let room: AgentRoom
+    let avatars: AgentIdentities
     let busy: Bool
     let submit: @MainActor (Fields) async -> Bool
+    @State private var effects = GroupEffects()
+    @State private var editor: GroupEditorTarget?
+    @State private var showingRoom = false
+
+    private func edit(_ tool: String) {
+        if room.members.contains(tool) { editor = GroupEditorTarget(id: tool) }
+    }
 
     var body: some View {
         ScrollViewReader { scroll in
@@ -164,17 +193,18 @@ private struct GroupChat: View {
                         VStack(spacing: 12) {
                             HStack(spacing: 8) {
                                 ForEach(room.members, id: \.self) { member in
-                                    AgentIcon(tool: member, size: 23)
-                                        .frame(width: 44, height: 44)
-                                        .background(SidekickStyle.surface, in: Circle())
-                                        .overlay(Circle().strokeBorder(SidekickStyle.rule))
+                                    Button { edit(member) } label: {
+                                        GroupPortrait(store: avatars, room: room, tool: member, size: 60)
+                                    }.buttonStyle(.plain)
                                 }
                             }
-                            Text(room.members.map { $0.capitalized }.joined(separator: " · ")).font(.headline)
-                            Text("发一个目标，让成员各自回答。").font(.subheadline).foregroundStyle(.secondary)
+                            Text(room.members.map { room.identity(avatars, $0).name }.joined(separator: " · ")).font(.headline)
+                            Text("发条消息，和大家聊聊。").font(.subheadline).foregroundStyle(.secondary)
                         }.frame(maxWidth: .infinity).padding(.vertical, 48)
                     }
-                    ForEach(room.posts) { post in GroupPostView(post: post).id(post.id) }
+                    ForEach(room.posts) { post in
+                        GroupPostView(post: post, room: room, avatars: avatars, edit: edit).id(post.id)
+                    }
                 }
                 .padding(16)
                 .frame(maxWidth: SidekickStyle.readingWidth)
@@ -185,12 +215,45 @@ private struct GroupChat: View {
                 if let last { scroll.scrollTo(last, anchor: .bottom) }
             }
         }
-        GroupComposer(room: room, busy: busy, submit: submit)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                HStack(spacing: 6) {
+                    Text(verbatim: room.name).font(.headline).lineLimit(1)
+                    ForEach(room.members, id: \.self) { member in
+                        let controller = effects.controller(member)
+                        GroupPortrait(store: avatars, room: room, tool: member, size: 32,
+                                      phase: room.typing.contains(member) ? "thinking" : "idle", controller: controller)
+                            .frame(minHeight: 44).contentShape(Rectangle())
+                            .onTapGesture { _ = controller.tap() }
+                            .onLongPressGesture { edit(member) }
+                            .accessibilityAddTraits(.isButton)
+                            .accessibilityAction { edit(member) }
+                    }
+                }
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button("伙伴小屋", systemImage: "house") { showingRoom = true }
+            }
+        }
+        .onChange(of: room.members) {
+            editor = nil
+            showingRoom = false
+        }
+        .sheet(item: $editor) { target in
+            AgentAvatarEditor(store: avatars, sessionKey: room.avatarKey(target.id), tool: target.id)
+        }
+        .sheet(isPresented: $showingRoom) {
+            GroupCompanionRoom(room: room, avatars: avatars)
+        }
+        GroupComposer(room: room, avatars: avatars, effects: effects, busy: busy, submit: submit)
     }
 }
 
 private struct GroupPostView: View {
     let post: GroupMessage
+    let room: AgentRoom
+    let avatars: AgentIdentities
+    let edit: (String) -> Void
 
     var body: some View {
         if post.kind == "question" {
@@ -206,24 +269,19 @@ private struct GroupPostView: View {
             .padding(.leading, 40)
             .frame(maxWidth: .infinity, alignment: .trailing)
         } else {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    AgentIcon(tool: post.author, size: 23)
-                    Text(verbatim: post.author.capitalized).font(.subheadline.weight(.semibold))
-                    if post.kind != "error" {
-                        let tint = post.kind == "summary" ? SidekickStyle.accent : Color.secondary
-                        Text(groupStageName(post.kind)).font(.caption.weight(.medium))
-                            .foregroundStyle(tint).padding(.horizontal, 8).padding(.vertical, 3)
-                            .background(tint.opacity(0.10), in: Capsule())
+            HStack(alignment: .top, spacing: 10) {
+                Button { edit(post.author) } label: {
+                    GroupPortrait(store: avatars, room: room, tool: post.author, size: 40)
+                }.buttonStyle(.plain).disabled(!room.members.contains(post.author))
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(verbatim: room.identity(avatars, post.author).name)
+                        .font(.subheadline.weight(.semibold))
+                    if post.kind == "error" {
+                        Text(post.text == "timeout" ? NSLocalizedString("等待回答超时", comment: "") : NSLocalizedString("未收到有效回答", comment: ""))
+                            .foregroundStyle(.red)
+                    } else {
+                        MessageProse(source: post.text, term: "")
                     }
-                    Spacer(minLength: 0)
-                    Text("#" + String(post.id)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                }
-                if post.kind == "error" {
-                    Text(post.text == "timeout" ? NSLocalizedString("等待回答超时", comment: "") : NSLocalizedString("未收到有效回答", comment: ""))
-                        .foregroundStyle(.red)
-                } else {
-                    MessageProse(source: post.text, term: "")
                 }
             }
         }
