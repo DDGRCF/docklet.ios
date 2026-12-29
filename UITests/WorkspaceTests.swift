@@ -9,6 +9,42 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testAvatarStagePreviewAndCancel() {
+        let app = chineseApp()
+        app.launchEnvironment["DOCKLET_TEST_STATION"] = "avatar-preview-" + UUID().uuidString
+        app.launchArguments.append("-test-remote-chat")
+        app.launch()
+        let row = app.descendants(matching: .any)["open-live/fixture"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 15))
+        row.tap()
+        let edit = app.buttons["editConversationAvatar"].firstMatch
+        XCTAssertTrue(edit.waitForExistence(timeout: 10))
+        edit.tap()
+
+        let panda = app.buttons["avatarPortrait-0"].firstMatch
+        XCTAssertTrue(panda.waitForExistence(timeout: 6))
+        panda.tap()
+        XCTAssertTrue(panda.wait(for: \.isSelected, toEqual: true, timeout: 3))
+        let preview = app.descendants(matching: .any)["avatarPreview"].firstMatch
+        XCTAssertTrue(preview.wait(for: \.label, toEqual: "大熊猫", timeout: 3))
+        capture("AvatarGallery")
+
+        app.segmentedControls["avatarTabs"].buttons["养成"].tap()
+        let finalStage = app.buttons["avatarStage-4"].firstMatch
+        XCTAssertTrue(finalStage.waitForExistence(timeout: 3))
+        finalStage.tap()
+        XCTAssertEqual(preview.value as? String, "神话期")
+        capture("AvatarGrowthPreview")
+        app.buttons["avatarCurrentStage"].tap()
+        XCTAssertEqual(preview.value as? String, "幼生期")
+        app.buttons["cancelAvatar"].tap()
+        XCTAssertTrue(edit.waitForExistence(timeout: 5))
+        edit.tap()
+        XCTAssertTrue(preview.wait(for: \.label, toEqual: "机器人", timeout: 5))
+        app.buttons["cancelAvatar"].tap()
+    }
+
+    @MainActor
     func testTerminalTabs() {
         let app = chineseApp()
         app.launchArguments += ["-test-remote-chat", "-test-terminal"]

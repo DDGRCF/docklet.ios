@@ -58,16 +58,24 @@ extension SidekickStyle {
 struct ComposerSurface: ViewModifier {
     let focused: Bool
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
-        let outline = RoundedRectangle(cornerRadius: 24, style: .continuous)
+        let outline = RoundedRectangle(cornerRadius: 26, style: .continuous)
+        let strong = contrast == .increased
+        let idle = Color.primary.opacity(strong ? 0.5 : scheme == .dark ? 0.15 : 0.10)
+        let active = SidekickStyle.accent.opacity(strong ? 1 : 0.65)
         content
-            .background(SidekickStyle.surface, in: outline)
-            .overlay {
-                outline.strokeBorder(focused ? SidekickStyle.accent.opacity(0.55) : SidekickStyle.rule,
-                                     lineWidth: focused ? 1.5 : 1)
+            .background {
+                outline.fill(SidekickStyle.surface)
+                    .shadow(color: .black.opacity(scheme == .dark ? 0.20 : 0.065), radius: 9, y: 3)
             }
-            .shadow(color: Color.black.opacity(scheme == .light ? 0.075 : 0.20), radius: 14, y: 5)
+            .overlay {
+                outline.strokeBorder(focused ? active : idle, lineWidth: focused ? 2 : 1)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: focused)
+                    .allowsHitTesting(false)
+            }
     }
 }
 

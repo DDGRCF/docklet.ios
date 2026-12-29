@@ -431,15 +431,17 @@
 "终端已连接" = "终端已连接";
 
 // Agent Avatar
-"avatar.sheet_title" = "Agent 头像设置";
+"avatar.sheet_title" = "伙伴头像";
 "avatar.cancel" = "取消";
 "avatar.reset" = "恢复默认";
 "avatar.apply" = "保存头像";
-"avatar.drag_hint" = "左右拖动可 360° 旋转预览";
-"avatar.motion" = "预览动作";
+"avatar.recenter" = "复位视角";
+"avatar.view_angle" = "%1$@，旋转 %2$lld°";
+"avatar.motion" = "动作";
 "avatar.nickname" = "昵称";
 "avatar.bio" = "一句话简介";
-"avatar.local" = "仅保存在本机并只对当前会话生效；其他会话和默认状态保持原有图标。";
+"avatar.bio_prompt" = "写一句伙伴的介绍";
+"avatar.local" = "仅保存在这台设备上，只用于当前会话。";
 "avatar.panda" = "大熊猫";
 "avatar.capybara" = "卡皮巴拉";
 "avatar.tiger" = "小老虎";
@@ -533,7 +535,7 @@
 "在看大家发言…" = "在看大家发言…";
 "新消息" = "新消息";
 "复制" = "复制";
-"avatar.gallery" = "选择形象";
+"avatar.gallery" = "形象";
 "avatar.dolls" = "人偶";
 "avatar.animals" = "动物";
 "avatar.blocks" = "方块";
@@ -609,9 +611,9 @@
 "已分派" = "已分派";
 "已停止" = "已停止";
 "上次记录" = "上次记录";
-"avatar.inspector_hint" = "拖动旋转，双指缩放。轻点两次表演招牌动作或复位视角。";
+"avatar.inspector_hint" = "左右滑动旋转，双指缩放。双击看招牌动作或复位视角。";
 "avatar.growth_status" = "%1$@ · 陪伴 %2$lld 天 · 完成 %3$lld 次任务";
-"avatar.growth_preview" = "当前为形态预览，不会更改实际成长进度。";
+"avatar.growth_preview" = "仅供试看，成长进度保持不变。";
 "avatar.care_progress" = "累计 %1$lld 次活动，保存后生效。";
 "avatar.play" = "传球";
 "avatar.ember_dragon" = "赤焰火龙";
@@ -633,7 +635,7 @@
 "avatar.head_panda" = "方头熊猫";
 "avatar.head_slime" = "方头果冻";
 "avatar.head_king" = "方头小王";
-"avatar.profile" = "编辑资料";
+"avatar.profile" = "资料";
 "avatar.care" = "养成";
 "avatar.reset_message" = "将清除当前会话的头像、成长记录和伙伴关系。";
 "avatar.signature" = "表演招牌动作";
@@ -653,7 +655,7 @@
 "avatar.mature" = "成熟期";
 "avatar.awake" = "觉醒期";
 "avatar.mythic" = "神话期";
-"avatar.current" = "当前";
+"avatar.back_to_current" = "返回当前形态";
 "avatar.study" = "学习";
 "avatar.train" = "锻炼";
 "avatar.bond" = "陪伴";

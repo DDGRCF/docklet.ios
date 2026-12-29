@@ -7,7 +7,8 @@ struct RemoteFixtureView: View {
     @State private var workspace: RemoteWorkspace
 
     init() {
-        let station = Station(id: "fixture", kind: "bridge", name: NSLocalizedString("测试工作站", comment: ""), online: true, revoked_at: nil)
+        let id = ProcessInfo.processInfo.environment["DOCKLET_TEST_STATION"] ?? "fixture"
+        let station = Station(id: id, kind: "bridge", name: NSLocalizedString("测试工作站", comment: ""), online: true, revoked_at: nil)
         let space = RemoteWorkspace(account: AccountModel(), station: station)
         space.useFixture(FixtureChannel())
         _workspace = State(initialValue: space)

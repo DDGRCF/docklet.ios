@@ -39,3 +39,6 @@ build/preview-session-contract
 xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library \
     Packages/SidekickKit/Sources/Domain/SessionIDs.swift Tests/SessionIDsContract.swift -o build/session-ids-contract
 build/session-ids-contract
+xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library \
+    Features/Remote/AvatarInspection.swift Tests/AvatarInspectionContract.swift -o build/avatar-inspection-contract
+build/avatar-inspection-contract

@@ -431,15 +431,17 @@
 "终端已连接" = "Terminal connected";
 
 // Agent Avatar
-"avatar.sheet_title" = "Agent avatar";
+"avatar.sheet_title" = "Companion avatar";
 "avatar.cancel" = "Cancel";
 "avatar.reset" = "Reset to default";
 "avatar.apply" = "Save avatar";
-"avatar.drag_hint" = "Drag left or right to rotate 360°";
-"avatar.motion" = "Preview";
+"avatar.recenter" = "Reset view";
+"avatar.view_angle" = "%1$@, rotated %2$lld°";
+"avatar.motion" = "Moves";
 "avatar.nickname" = "Name";
 "avatar.bio" = "Short bio";
-"avatar.local" = "Saved on this device for this conversation only. Other sessions keep their original icons.";
+"avatar.bio_prompt" = "Introduce your companion";
+"avatar.local" = "Saved on this device for this conversation only.";
 "avatar.panda" = "Giant Panda";
 "avatar.capybara" = "Capybara";
 "avatar.tiger" = "Tiger";
@@ -533,7 +535,7 @@
 "在看大家发言…" = "Reading replies…";
 "新消息" = "New messages";
 "复制" = "Copy";
-"avatar.gallery" = "Appearance";
+"avatar.gallery" = "Gallery";
 "avatar.dolls" = "Dolls";
 "avatar.animals" = "Animals";
 "avatar.blocks" = "Blocks";
@@ -609,9 +611,9 @@
 "已分派" = "Dispatched";
 "已停止" = "Stopped";
 "上次记录" = "Last known state";
-"avatar.inspector_hint" = "Drag to rotate, pinch to zoom. Double-tap to perform or reset the view.";
+"avatar.inspector_hint" = "Drag sideways to rotate, pinch to zoom. Double-tap to perform or reset the view.";
 "avatar.growth_status" = "%1$@ · %2$lld days together · %3$lld tasks";
-"avatar.growth_preview" = "Preview only. Your progress stays the same.";
+"avatar.growth_preview" = "Previewing this stage leaves your progress unchanged.";
 "avatar.care_progress" = "%1$lld activities · Changes take effect when saved.";
 "avatar.play" = "Play ball";
 "avatar.ember_dragon" = "Ember Dragon";
@@ -653,7 +655,7 @@
 "avatar.mature" = "Mature";
 "avatar.awake" = "Awakened";
 "avatar.mythic" = "Mythic";
-"avatar.current" = "Current";
+"avatar.back_to_current" = "Show current stage";
 "avatar.study" = "Study";
 "avatar.train" = "Train";
 "avatar.bond" = "Bond";

@@ -24,6 +24,16 @@ enum PixelImageRenderer {
         )
     }
 
+    // 角标下方始终是白底，深色模式也要保留足够的图形对比。
+    static func markColor(_ phase: String) -> UIColor {
+        switch phase {
+        case "approval", "question": UIColor(red: 0.59, green: 0.32, blue: 0.04, alpha: 1)
+        case "failed": UIColor(red: 0.76, green: 0.14, blue: 0.19, alpha: 1)
+        case "done": UIColor(red: 0.02, green: 0.44, blue: 0.31, alpha: 1)
+        default: UIColor(SidekickStyle.ink)
+        }
+    }
+
     static func notificationPNG(slot: Int, mood: String = "idle", stage: Int = 0) -> Data? {
         guard let cg = CabinSprites.growth(slot, stage) ?? CabinSprites.frame(slot, CabinSprites.clip(mood), 4) else { return nil }
         let outSize: CGFloat = 192
@@ -43,7 +53,7 @@ enum PixelImageRenderer {
                 let badge = CGRect(x: 119, y: 20, width: 50, height: 50)
                 UIColor.white.setFill()
                 ctx.cgContext.fillEllipse(in: badge)
-                icon.withTintColor(.systemIndigo, renderingMode: .alwaysOriginal).draw(in: badge)
+                icon.withTintColor(markColor(mood), renderingMode: .alwaysOriginal).draw(in: badge)
             }
         }
         return image.pngData()
@@ -269,10 +279,14 @@ struct AgentAvatar: View {
                 AgentIcon(tool: identity.tool, size: size * 0.78)
             }
             if let mark = frame?.mark ?? CabinSprites.symbol(phase) {
+                let diameter = min(36, max(12, size * 0.36))
                 Image(systemName: mark)
-                    .symbolRenderingMode(.palette).foregroundStyle(.white, SidekickStyle.accent)
-                    .font(.system(size: size * 0.35, weight: .bold))
-                    .shadow(color: .black.opacity(0.3), radius: 1)
+                    .symbolRenderingMode(.monochrome)
+                    .foregroundStyle(Color(uiColor: PixelImageRenderer.markColor(phase)))
+                    .font(.system(size: diameter * (mark.hasSuffix(".circle.fill") ? 0.88 : 0.62), weight: .semibold))
+                    .frame(width: diameter, height: diameter)
+                    .background(.white, in: Circle())
+                    .shadow(color: .black.opacity(0.16), radius: 1, y: 0.5)
             }
         }
         .frame(width: size, height: size)

@@ -24,7 +24,7 @@ private struct DocumentReader: View {
     var body: some View {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
+            .safeAreaBar(edge: .bottom, spacing: 0) {
                 DocumentActions(url: url, canShowSource: [.markdown, .html, .svg].contains(format),
                                 sourceMode: $sourceMode)
             }
@@ -81,49 +81,88 @@ private struct DocumentActions: View {
     @State private var noApplication = false
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            actions.fixedSize()
-            actions.labelStyle(.iconOnly)
+        GlassEffectContainer(spacing: 6) {
+            ViewThatFits(in: .horizontal) {
+                dock.fixedSize()
+                HStack(spacing: 12) {
+                    modeButton
+                    fileButtons.labelStyle(.iconOnly)
+                }.fixedSize()
+                dock.labelStyle(.iconOnly).dynamicTypeSize(...DynamicTypeSize.xxxLarge).fixedSize()
+            }
+            // 锚点跟随末尾的“用其他应用打开”，切换布局时仍是同一个控制器。
+            .background(alignment: .trailing) {
+                FileActionAnchor(controller: presenter)
+                    .frame(width: 44, height: 44)
+                    .padding(.trailing, 6)
+                    .allowsHitTesting(false)
+            }
         }
-        .font(.subheadline)
-        .buttonStyle(.borderless)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 4)
-        .background(FileActionAnchor(controller: presenter).allowsHitTesting(false))
+        .font(.subheadline.weight(.medium))
+        .buttonStyle(.plain)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
         .frame(maxWidth: .infinity)
-        .background(.bar)
         .alert("未找到可打开此文件的应用。", isPresented: $noApplication) {
             Button("关闭", role: .cancel) {}
         }
     }
 
-    private var actions: some View {
-        HStack(spacing: 20) {
-            if canShowSource {
-                Button { sourceMode.toggle() } label: {
-                    Group {
-                        if sourceMode {
-                            Label("显示预览", systemImage: "eye")
-                        } else {
-                            Label("查看源码", systemImage: "chevron.left.forwardslash.chevron.right")
-                        }
+    private var dock: some View {
+        HStack(spacing: 12) {
+            modeButton
+            fileButtons
+        }
+    }
+
+    @ViewBuilder private var modeButton: some View {
+        if canShowSource {
+            Button { sourceMode.toggle() } label: {
+                Group {
+                    if sourceMode {
+                        Label("显示预览", systemImage: "eye")
+                    } else {
+                        Label("查看源码", systemImage: "chevron.left.forwardslash.chevron.right")
                     }
-                    .frame(minWidth: 44, minHeight: 44)
                 }
+                .padding(.horizontal, 14)
+                .frame(minWidth: 48, minHeight: 48)
+                .contentShape(.capsule)
             }
+            .foregroundStyle(.tint)
+            .glassEffect(.regular.interactive(), in: .capsule)
+            .accessibilityShowsLargeContentViewer()
+        }
+    }
+
+    private var fileButtons: some View {
+        HStack(spacing: 4) {
             ShareLink(item: url) {
-                Label("分享文件", systemImage: "square.and.arrow.up").frame(minWidth: 44, minHeight: 44)
+                command("分享文件", icon: "square.and.arrow.up")
             }
+            .accessibilityShowsLargeContentViewer()
             .accessibilityIdentifier("sharePreviewFile")
             Button { presenter.save(url) } label: {
-                Label("另存文件", systemImage: "square.and.arrow.down").frame(minWidth: 44, minHeight: 44)
+                command("另存文件", icon: "square.and.arrow.down")
             }
+            .accessibilityShowsLargeContentViewer()
             .accessibilityIdentifier("savePreviewFile")
             Button { noApplication = !presenter.open(url) } label: {
-                Label("用其他应用打开", systemImage: "arrow.up.forward.app").frame(minWidth: 44, minHeight: 44)
+                command("用其他应用打开", icon: "arrow.up.forward.app")
             }
+            .accessibilityShowsLargeContentViewer()
             .accessibilityIdentifier("openPreviewFile")
         }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .glassEffect(.regular, in: .capsule)
+    }
+
+    private func command(_ title: LocalizedStringKey, icon: String) -> some View {
+        Label(title, systemImage: icon)
+            .padding(.horizontal, 8)
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(.rect)
     }
 }
 
@@ -140,13 +179,23 @@ private struct FileActionAnchor: UIViewControllerRepresentable {
 private final class FileActionController: UIViewController, UIDocumentInteractionControllerDelegate {
     private var menu: UIDocumentInteractionController?
 
+    private var canPresent: Bool {
+        guard viewIfLoaded?.window != nil, !view.bounds.isEmpty, menu == nil else { return false }
+        var host: UIViewController? = self
+        while let current = host {
+            if current.presentedViewController != nil || current.isBeingDismissed { return false }
+            host = current.parent
+        }
+        return true
+    }
+
     func save(_ url: URL) {
-        guard view.window != nil, menu == nil, presentedViewController == nil else { return }
+        guard canPresent else { return }
         present(UIDocumentPickerViewController(forExporting: [url], asCopy: true), animated: true)
     }
 
     func open(_ url: URL) -> Bool {
-        guard view.window != nil, menu == nil, presentedViewController == nil else { return true }
+        guard canPresent else { return true }
         let controller = UIDocumentInteractionController(url: url)
         controller.delegate = self
         menu = controller

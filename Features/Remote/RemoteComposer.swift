@@ -279,22 +279,31 @@ struct RemoteComposer: View {
         case .latest:
             Button("回到最新", systemImage: "arrow.down", action: latest)
                 .labelStyle(.iconOnly).buttonStyle(MessageButtonStyle())
-                .glassEffect(.regular.interactive(), in: .circle)
+                .foregroundStyle(SidekickStyle.accent)
+                .modifier(ComposerHintSurface(singleButton: true))
+                .accessibilityShowsLargeContentViewer()
                 .accessibilityIdentifier("jumpToLatest")
         case .compact:
             if compactReady, let percent = chat.options.contextPercent {
-                HStack(spacing: 8) {
-                    Image(systemName: "arrow.down.right.and.arrow.up.left").foregroundStyle(SidekickStyle.accent)
-                    Text(String(format: NSLocalizedString("上下文已用 %1$@%%", comment: ""), "\(percent)"))
-                        .foregroundStyle(.secondary)
-                    Button("压缩") { chat.panel = .compact }
-                        .fontWeight(.semibold).frame(minHeight: 44)
-                    Button("关闭", systemImage: "xmark") { compactDismissed = true }
-                        .labelStyle(.iconOnly).buttonStyle(MessageButtonStyle(size: 12))
+                let usage = String(format: NSLocalizedString("上下文已用 %1$@%%", comment: ""), "\(percent)")
+                HStack(spacing: 0) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.down.right.and.arrow.up.left")
+                                .foregroundStyle(SidekickStyle.accent).accessibilityHidden(true)
+                            Text(verbatim: usage).monospacedDigit()
+                            compactButton
+                        }.fixedSize(horizontal: true, vertical: false)
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(verbatim: usage).monospacedDigit().fixedSize(horizontal: false, vertical: true)
+                            compactButton
+                        }.padding(.top, 10)
+                    }
+                    closeHint { compactDismissed = true }
                 }
-                .font(.subheadline).padding(.leading, 16)
-                .background(SidekickStyle.surface, in: .capsule)
-                .shadow(color: .black.opacity(0.11), radius: 10, y: 2)
+                .font(.subheadline)
+                .padding(.leading, 14)
+                .modifier(ComposerHintSurface())
                 .accessibilityIdentifier("compactHint")
             }
         case .paste:
@@ -308,21 +317,41 @@ struct RemoteComposer: View {
                             selection = AttachmentSelection(prepared: [file])
                         } catch { chat.error = error.localizedDescription }
                     }
-                    Text("粘贴图片").font(.caption)
+                    .labelStyle(.iconOnly)
+                    .accessibilityLabel("粘贴图片")
+                    Text("粘贴图片").font(.subheadline).accessibilityHidden(true)
                 } else {
                     PasteButton(payloadType: String.self) { items in
                         dismissPaste()
                         chat.draft.append(items.joined(separator: "\n"))
                     }
                 }
-                Button("关闭", systemImage: "xmark") { dismissPaste() }
-                    .labelStyle(.iconOnly).buttonStyle(MessageButtonStyle(size: 12))
+                closeHint { dismissPaste() }
             }
-            .padding(.leading, 8).background(SidekickStyle.surface, in: .capsule)
-            .shadow(color: .black.opacity(0.11), radius: 10, y: 2)
+            .controlSize(.large)
+            .buttonBorderShape(.capsule)
+            .modifier(ComposerHintSurface())
             .accessibilityIdentifier("pasteHint")
         case .none: EmptyView()
         }
+    }
+
+    private var compactButton: some View {
+        Button { chat.panel = .compact } label: {
+            Text("压缩").fontWeight(.semibold)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(SidekickStyle.accent)
+    }
+
+    private func closeHint(_ action: @escaping () -> Void) -> some View {
+        Button("关闭", systemImage: "xmark", action: action)
+            .labelStyle(.iconOnly)
+            .buttonStyle(MessageButtonStyle(size: 12))
+            .foregroundStyle(.secondary)
+            .accessibilityShowsLargeContentViewer()
     }
 
     var body: some View {
@@ -650,6 +679,27 @@ struct RemoteComposer: View {
                 }
             }
         }.scrollIndicators(.hidden)
+    }
+}
+
+/// 提示悬在输入区上方。只有独立按钮响应整块玻璃的按压，组合提示各自响应操作。
+private struct ComposerHintSurface: ViewModifier {
+    var singleButton = false
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
+        let hint = content.padding(2)
+        if reduceTransparency || contrast == .increased {
+            hint.background {
+                shape.fill(SidekickStyle.surface)
+                    .overlay { shape.strokeBorder(.primary.opacity(contrast == .increased ? 0.5 : 0.18)) }
+            }
+        } else {
+            hint.glassEffect(singleButton && !reduceMotion ? .regular.interactive() : .regular, in: shape)
+        }
     }
 }
 
