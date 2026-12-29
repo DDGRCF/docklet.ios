@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+if [[ $# != 1 ]]; then echo "用法 scripts/test-d3 /路径/d3.litertlm" >&2; exit 2; fi
+model="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+cd "$(dirname "$0")/.."
+test "$(shasum -a 256 "$model" | cut -d ' ' -f1)" = fe57f2e3e3bef895b93c4d0d6b202a074ac70cc648285a1ecad31eea2ab1d270
+work=$(mktemp -d /tmp/docklet-d3.XXXXXXXX)
+trap 'rm -f "$work"/{archive,tokenizer,bridge.h,tokenizer.json}; rmdir "$work"' EXIT
+echo '#include <zlib.h>' > "$work/bridge.h"
+xcrun --sdk macosx swiftc -swift-version 6 -O -parse-as-library -import-objc-header "$work/bridge.h" -lz \
+    Features/Companion/{D3Archive,D3Tokenizer}.swift Tests/D3ArchiveContract.swift -o "$work/archive"
+"$work/archive" "$model" "$work/tokenizer.json"
+xcrun --sdk macosx swiftc -swift-version 6 -O -parse-as-library \
+    Features/Companion/D3Tokenizer.swift Tests/D3TokenizerContract.swift -o "$work/tokenizer"
+"$work/tokenizer" "$work/tokenizer.json"

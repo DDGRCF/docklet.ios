@@ -8,9 +8,9 @@ struct SessionTask: Hashable, Identifiable {
         var seen = Set<String>()
         return rows.prefix(64).compactMap {
             let id = $0.string("id"), state = $0.string("state")
-            guard !id.isEmpty, id.utf8.count <= 512, seen.insert(id).inserted else { return nil }
-            let allowed = ["starting", "running", "dispatched", "completed", "failed", "stopped"]
-            return SessionTask(id: id, state: allowed.contains(state) ? state : "previous")
+            let allowed = ["starting", "running", "dispatched", "completed", "failed", "stopped", "previous"]
+            guard !id.isEmpty, id.utf8.count <= 512, allowed.contains(state), seen.insert(id).inserted else { return nil }
+            return SessionTask(id: id, state: state)
         }
     }
 }
@@ -21,6 +21,7 @@ struct RemoteEntry: Identifiable, Hashable {
     var isDesktop: Bool { sessionID.hasPrefix("desktop:") }
     var conversation: String
     let backend, relation, activity: Int
+    let groupManaged: Bool
     let resumable: Bool
     let parent, liveID: String
     let updated: Date?
@@ -33,6 +34,21 @@ struct RemoteEntry: Identifiable, Hashable {
         conversation.isEmpty ? id : historyID(conversation)
     }
     var terminal: Bool { backend == 1 || backend == 2 }
+    var returnTool: String? {
+        guard terminal, !isDesktop, !sessionID.isEmpty, !sessionID.hasPrefix("_resume_") else { return nil }
+        if tool == "pi" { return "pi" }
+        guard !conversation.isEmpty, !conversation.hasPrefix("_pending_") else { return nil }
+        if tool == "agy" { return "antigravity" }
+        return ["antigravity", "opencode", "devin", "grok", "claude", "omp"].contains(tool) ? tool : nil
+    }
+
+    func acceptsReturn(_ row: Fields) -> Bool {
+        let result = RemoteEntry(row)
+        guard let returnTool, row.flag("live"), result.tool == returnTool, result.backend == 3,
+              !result.sessionID.isEmpty, result.sessionID != sessionID, !result.conversation.isEmpty else { return false }
+        return returnTool == "pi" || result.conversation == conversation
+    }
+
     var folder: String? {
         let path = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !path.isEmpty else { return nil }
@@ -59,6 +75,7 @@ struct RemoteEntry: Identifiable, Hashable {
     }
 
     init(_ row: Fields, history: Bool = false) {
+        groupManaged = row.flag("group_managed")
         instance = row.string("instance_id")
         tasks = history ? [] : SessionTask.snapshot(row.rows("tasks"))
         liveID = history ? row.string("session_id") : row.string("id")

@@ -1,68 +1,89 @@
 import Foundation
 
-/// 与 Android RoomModels 保持编号一致，36 是已退役的形象。
+/// 分组和编号与 Android RoomModels 一致，每组九款。
 public enum CabinCatalog {
-    public static let groups = (0..<4).map { Array(($0 * 9)..<($0 * 9 + 9)) }
-    private static let models: [(name: String, background: UInt32)] = [
-        ("dino", 0xFFDCF5E5),
-        ("dragon", 0xFFE0F3F7),
-        ("tiger", 0xFFFFF0DB),
-        ("lion", 0xFFFFF4D6),
-        ("robot", 0xFFDFE8FA),
-        ("cat", 0xFFFCE8F0),
-        ("dog", 0xFFF7EDE1),
-        ("bunny", 0xFFD5F2EC),
-        ("fox", 0xFFFDEADF),
-        ("azure_dragon", 0xFFDCF4F5),
-        ("ember_dragon", 0xFFFDE8DF),
-        ("frost_dragon", 0xFFE2F3FF),
-        ("storm_dragon", 0xFFEAE4FB),
-        ("koi_fish", 0xFFFFF0E8),
-        ("phoenix", 0xFFFFF0DF),
-        ("spirit_deer", 0xFFE5F4F8),
-        ("nine_tail_fox", 0xFFFCEEE8),
-        ("star_jellyfish", 0xFFE6ECFF),
-        ("cube_bot", 0xFFDFE8FA),
-        ("cube_tv", 0xFFFCEEE6),
-        ("cube_knight", 0xFFE4EAF6),
-        ("cube_astro", 0xFFE6ECFA),
-        ("cube_arcade", 0xFFECE4FC),
-        ("cube_cat", 0xFFF2E8FC),
-        ("cube_dino", 0xFFE0F4E4),
-        ("cube_owl", 0xFFF2EFE2),
-        ("cube_core", 0xFFE2E8FA),
-        ("head_bot", 0xFFDFE8FA),
-        ("head_kitty", 0xFFFCECF4),
-        ("head_tv", 0xFFE0F4F0),
-        ("head_shiba", 0xFFFBEEDB),
-        ("head_frog", 0xFFE2F4DF),
-        ("head_panda", 0xFFEEF2EE),
-        ("head_dev", 0xFFE4EAF6),
-        ("head_slime", 0xFFE6F2FF),
-        ("head_king", 0xFFEFE8FA),
+    public static let sections = ["dolls", "animals", "blocks", "cubeDolls", "sprites", "pets"]
+    public static let groups = sections.indices.map { Array(($0 * 9)..<($0 * 9 + 9)) }
+    private static let models: [(name: String, background: UInt32, grounded: Bool)] = [
+        ("panda", 0xFFDBF6EB, true),
+        ("capybara", 0xFFFFF0D5, true),
+        ("tiger", 0xFFFFF0DB, true),
+        ("lion", 0xFFFFF4D6, true),
+        ("robot", 0xFFDFE8FA, true),
+        ("cat", 0xFFFCE8F0, true),
+        ("dog", 0xFFF7EDE1, true),
+        ("bunny", 0xFFD5F2EC, true),
+        ("fox", 0xFFFDEADF, true),
+        ("azure_dragon", 0xFFDCF4F5, false),
+        ("ember_dragon", 0xFFFDE8DF, false),
+        ("frost_dragon", 0xFFE2F3FF, false),
+        ("storm_dragon", 0xFFEAE4FB, false),
+        ("koi_fish", 0xFFFFF0E8, false),
+        ("phoenix", 0xFFFFF0DF, false),
+        ("spirit_deer", 0xFFE5F4F8, true),
+        ("nine_tail_fox", 0xFFFCEEE8, true),
+        ("star_jellyfish", 0xFFE6ECFF, false),
+        ("cube_bot", 0xFFDFE8FA, true),
+        ("cube_tv", 0xFFFCEEE6, true),
+        ("cube_knight", 0xFFE4EAF6, true),
+        ("cube_astro", 0xFFE6ECFA, false),
+        ("cube_arcade", 0xFFECE4FC, true),
+        ("cube_cat", 0xFFF2E8FC, true),
+        ("cube_dino", 0xFFE0F4E4, true),
+        ("cube_owl", 0xFFF2EFE2, false),
+        ("cube_core", 0xFFE2E8FA, false),
+        ("head_bot", 0xFFDFE8FA, true),
+        ("head_kitty", 0xFFFCECF4, true),
+        ("head_tv", 0xFFE0F4F0, true),
+        ("head_shiba", 0xFFFBEEDB, true),
+        ("head_frog", 0xFFE2F4DF, true),
+        ("head_panda", 0xFFEEF2EE, true),
+        ("head_dev", 0xFFE4EAF6, true),
+        ("head_slime", 0xFFE6F2FF, false),
+        ("head_king", 0xFFEFE8FA, false),
+        ("leiyi", 0xFFFFF6D8, false),
+        ("gaia", 0xFFF2E8EA, true),
+        ("cassius", 0xFFE6F3FC, true),
+        ("blake", 0xFFEAE8F8, true),
+        ("muse", 0xFFFCEAE8, false),
+        ("puni", 0xFFFAF6E8, false),
+        ("hamoret", 0xFFECEEF4, false),
+        ("mika", 0xFFFFF4E4, false),
+        ("blazing_ape", 0xFFFCECE2, true),
+        ("pet_panda", 0xFFDBF6EB, true),
+        ("pet_capybara", 0xFFFFF0D5, true),
+        ("pet_tiger", 0xFFFFF0DB, true),
+        ("pet_lion", 0xFFFFF4D6, true),
+        ("pet_robot", 0xFFDFE8FA, true),
+        ("pet_cat", 0xFFFCE8F0, true),
+        ("pet_dog", 0xFFF7EDE1, true),
+        ("pet_bunny", 0xFFD5F2EC, true),
+        ("pet_fox", 0xFFFDEADF, true),
     ]
 
     public static func valid(_ slot: Int) -> Bool { models.indices.contains(slot) }
-    public static func restored(_ slot: Int) -> Int? {
-        slot == 36 ? 18 : (valid(slot) ? slot : nil)
-    }
-    public static func name(_ slot: Int) -> String { models[restored(slot) ?? 4].name }
-    public static func background(_ slot: Int) -> UInt32 { models[restored(slot) ?? 4].background }
-    public static func grounded(_ slot: Int) -> Bool {
-        ![1, 9, 10, 11, 12, 13, 14, 17, 21, 25, 26, 34, 35].contains(slot)
-    }
+    public static func name(_ slot: Int) -> String { models[slot].name }
+    public static func background(_ slot: Int) -> UInt32 { models[slot].background }
+    public static func grounded(_ slot: Int) -> Bool { models[slot].grounded }
 
-    /// 折叠时仍展示本分组已选形象。
-    public static func visible(_ group: [Int], selected: Int, expanded: Bool) -> [Int] {
-        if expanded || group.count <= 3 { return group }
-        let row = Array(group.prefix(3))
-        return !group.contains(selected) || row.contains(selected) ? row : [row[0], row[1], selected]
+    public static func defaultSlot(for tool: String) -> Int {
+        switch tool.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "pi": return 5
+        case "codex": return 4
+        case "claude": return 3
+        case "omp": return 2
+        case "opencode": return 0
+        case "devin": return 6
+        case "grok": return 8
+        case "agy", "antigravity": return 1
+        default: return 7
+        }
     }
 }
 
 /// 行序与 RoomAtlas 导出器一致。
-public enum CabinClip: Int, Sendable {
-    case idle, walkLeft, walkRight, catchBall, waveLeft, waveRight, earLeft, earRight, focus, orbit
+public enum CabinClip: Int, CaseIterable, Sendable {
+    case idle, walkLeft, walkRight, catchBall, waveLeft, waveRight, earLeft, earRight, focus, orbit, signature
 }
 
 public enum CabinMode: Int, CaseIterable, Sendable { case auto, chat, play, solo }

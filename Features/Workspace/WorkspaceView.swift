@@ -7,8 +7,8 @@ struct WorkspaceView: View {
     @State private var query = ""
     @SceneStorage("session") private var selection: String?
     @SceneStorage("demo.showArchived") private var showArchived = false
-    @AppStorage("demo.pinned") private var pinned = DemoSessionIDs()
-    @AppStorage("demo.archived") private var archived = DemoSessionIDs()
+    @AppStorage(SessionIDs.Key.demoPinned.rawValue) private var pinned = SessionIDs()
+    @AppStorage(SessionIDs.Key.demoArchived.rawValue) private var archived = SessionIDs()
 
     private var matches: [DemoSession] {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)

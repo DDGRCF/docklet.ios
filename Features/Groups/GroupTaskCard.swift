@@ -9,6 +9,7 @@ struct GroupTaskCard: View {
     }
 
     private var title: String {
+        if !prompt.roles.isEmpty { return NSLocalizedString("群聊分工已更新", comment: "") }
         if prompt.pending { return NSLocalizedString("等待同伴交付", comment: "") }
         if !prompt.review { return NSLocalizedString("群聊任务", comment: "") }
         let peers = prompt.replies.map(\.author).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
@@ -45,6 +46,10 @@ struct GroupTaskCard: View {
                     if !prompt.missing.isEmpty {
                         Text(verbatim: NSLocalizedString("未能参与", comment: "") + " · " + prompt.missing.joined(separator: " · "))
                             .font(.subheadline)
+                    }
+                    ForEach(prompt.roles.indices, id: \.self) { i in
+                        let row = prompt.roles[i]
+                        LabeledContent(row.author, value: row.text).font(.subheadline)
                     }
                     ForEach(prompt.replies.indices, id: \.self) { i in
                         let row = prompt.replies[i]

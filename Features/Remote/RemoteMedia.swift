@@ -8,6 +8,36 @@ enum MediaDestination {
     case group(String)
 }
 
+/// 每次预览独占一份原件。文件的生命周期跟随展示或分享它的路由。
+final class PreviewDownload: Identifiable, Sendable {
+    let id = UUID()
+    let url: URL
+    let mime: String
+
+    fileprivate init(data: Data, filename: String, mime: String) async throws {
+        try Task.checkCancellation()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(id.uuidString, isDirectory: true)
+        let file = folder.appendingPathComponent(filename, isDirectory: false)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        do {
+            #if os(iOS)
+            try data.write(to: file, options: [.atomic, .completeFileProtection])
+            #else
+            try data.write(to: file, options: .atomic)
+            #endif
+            try Task.checkCancellation()
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+            throw error
+        }
+        self.url = file
+        self.mime = mime
+    }
+
+    deinit { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+}
+
 extension MediaCache {
     static func downloadName(_ name: String, mime: String) throws -> String {
         var filename = (name as NSString).lastPathComponent
@@ -78,8 +108,14 @@ extension MediaCache {
         try Task.checkCancellation()
         try check()
         if !reload, let cached = payloads.object(forKey: id as NSString), cached.data.count <= limit,
-           expected.isEmpty || cached.hash == expected { return cached }
-        if !reload, let cached = downloads?.lookup(id, hash: expected, limit: limit) { return cached }
+           expected.isEmpty || cached.hash == expected {
+            progress(cached.data.count, cached.data.count)
+            return cached
+        }
+        if !reload, let cached = downloads?.lookup(id, hash: expected, limit: limit) {
+            progress(cached.data.count, cached.data.count)
+            return cached
+        }
         reading.insert(id)
         defer { reading.remove(id) }
         var bytes = Data()
@@ -109,13 +145,20 @@ extension MediaCache {
             progress(bytes.count, total)
             if reply.flag("eof") { break }
         }
-        guard bytes.count == total, Data(SHA256.hash(data: bytes)) == hash else { throw LinkError.invalid }
+        try Task.checkCancellation()
+        try check()
+        guard bytes.count == total, await Self.digest(bytes) == hash else { throw LinkError.invalid }
+        try Task.checkCancellation()
+        try check()
         let original = MediaPayload(bytes, hash: hash, mime: mime)
         downloads?.store(original, id: id)
         if bytes.count <= 6 * 1024 * 1024 { payloads.setObject(original, forKey: id as NSString, cost: bytes.count) }
         return original
     }
 
+    private nonisolated static func digest(_ data: Data) async -> Data {
+        Data(SHA256.hash(data: data))
+    }
 }
 
 extension RemoteChat {
@@ -131,54 +174,49 @@ extension RemoteChat {
             progress?.completed = completed
         }
         recordTransfer(relative, hash: digest)
-        draft += (draft.isEmpty ? "" : "\n") + "@" + relative + " "
+        addFile(relative)
     }
 
-    func readMedia(_ id: String, expected: Data, limit: Int, manual: Bool = false, reload: Bool = false) async throws -> MediaPayload {
+    func readMedia(_ id: String, expected: Data, limit: Int, reload: Bool = false) async throws -> MediaPayload {
         let channel = link
+        let epoch = generation
         return try await mediaCache.read(id, expected: expected, limit: limit, channel: channel, reload: reload) {
             guard connected && link === channel else { throw LinkError.offline }
-            if manual { try checkTransfer() }
-        } progress: { completed, total in
-            if manual {
-                progress?.total = total
-                progress?.completed = completed
-            }
+            guard generation == epoch else { throw CancellationError() }
         }
     }
 
-    func download(_ id: String, name: String, expected: Data, reload: Bool = false) {
-        perform {
-            self.progress = FileTransfer(name: name, uploading: false)
-            defer { self.progress = nil }
-            let original = try await self.readMedia(id, expected: expected, limit: 48 * 1024 * 1024, manual: true, reload: reload)
-            let bytes = original.data
-            let hash = original.hash
-            let mime = original.mime
-            let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-            let filename = try MediaCache.downloadName(name, mime: mime)
-            let file = folder.appendingPathComponent(filename)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            do {
-                #if os(iOS)
-                try bytes.write(to: file, options: [.atomic, .completeFileProtection])
-                #else
-                try bytes.write(to: file, options: .atomic)
-                #endif
-            } catch {
-                try? FileManager.default.removeItem(at: folder)
-                throw error
-            }
-            self.clearPreview()
-            self.progress?.total = bytes.count
-            if let save = self.saveDownload {
+    func download(_ id: String, name: String, expected: Data, reload: Bool = false,
+                  progress: @MainActor (_ completed: Int, _ total: Int) -> Void = { _, _ in }) async throws -> PreviewDownload {
+        let channel = link
+        let epoch = generation
+        let wasClosed = closed
+        @MainActor func check() throws {
+            try Task.checkCancellation()
+            guard connected, link === channel, generation == epoch, closed == wasClosed else { throw CancellationError() }
+        }
+        do {
+            try check()
+            let original = try await mediaCache.read(id, expected: expected, limit: 48 * 1024 * 1024,
+                                                     channel: channel, reload: reload, check: { try check() }) { progress($0, $1) }
+            try check()
+            let filename = try MediaCache.downloadName(name, mime: original.mime)
+            let file = try await PreviewDownload(data: original.data, filename: filename, mime: original.mime)
+            try check()
+            let count = original.data.count
+            if let save = saveDownload {
                 do {
-                    try save(DownloadItem(id: id, name: filename, hash: hash, size: bytes.count, downloadedAt: Date()))
+                    try save(DownloadItem(id: id, name: filename, hash: original.hash, size: count, downloadedAt: Date()))
                 } catch { self.error = String(format: NSLocalizedString("下载成功，未能保存记录。%@", comment: ""), error.localizedDescription) }
             } else {
-                self.recordTransfer(id, hash: hash)
+                recordTransfer(FileTransfer(name: filename, uploading: false, total: count, completed: count,
+                                            reference: id, hash: original.hash))
             }
-            self.preview = file
+            try check()
+            return file
+        } catch {
+            try check()
+            throw error
         }
     }
 }

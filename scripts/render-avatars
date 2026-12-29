@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""用已构建的 Android JVM 和 Rust 宿主库离线导出图集。默认逐字节比对，--write 才更新资源。
+
+先在 android/ 执行 ./gradlew --offline --max-workers=1 :buildAvatarHost :core:motion:testClasses。
+需要 JDK 21、Python 3.11 和该 Gradle 构建使用的依赖缓存。编译和渲染仅写入 /tmp。
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import tomllib
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--write", action="store_true", help="检查完整输出后写入 Resources/Playroom")
+args = parser.parse_args()
+ios = Path(__file__).resolve().parent.parent
+android = ios.parent / "android"
+motion = android / "core/motion"
+host = android / "build/avatar-host/release"
+gradle = Path(os.getenv("GRADLE_USER_HOME", Path.home() / ".gradle"))
+modules = gradle / "caches/modules-2/files-2.1"
+versions = tomllib.loads((android / "gradle/libs.versions.toml").read_text())["versions"]
+java = Path(os.environ["JAVA_HOME"]) / "bin/java" if "JAVA_HOME" in os.environ else "java"
+
+
+def jar(group, name, version):
+    matches = list((modules / group / name / version).glob(f"*/{name}-{version}.jar"))
+    if len(matches) != 1:
+        raise SystemExit(f"检查 Gradle 缓存 {group}:{name}:{version}")
+    return matches[0]
+
+
+def kotlin(name):
+    return jar("org.jetbrains.kotlin", f"kotlin-{name}", versions["kotlin"])
+
+
+runtime = [
+    motion / "build/classes/kotlin/main", motion / "build/classes/kotlin/test",
+    android / "core/stack/build/classes/kotlin/main", motion / "src/main/resources",
+    android / "app/src/main/resources", kotlin("stdlib"),
+    *(jar("org.jetbrains.kotlinx", f"kotlinx-serialization-{name}-jvm", versions["serialization"])
+      for name in ["json", "core"]),
+]
+compiler = [
+    kotlin("compiler-embeddable"), kotlin("script-runtime"), kotlin("daemon-embeddable"), kotlin("stdlib"),
+    jar("org.jetbrains.kotlin", "kotlin-reflect", "2.4.0"),
+    jar("org.jetbrains.kotlinx", "kotlinx-coroutines-core-jvm", versions["coroutines"]),
+    jar("org.jetbrains", "annotations", "23.0.0"),
+]
+if not host.is_dir() or not all(path.exists() for path in runtime):
+    raise SystemExit("先构建 Android :buildAvatarHost 和 :core:motion:testClasses")
+catalog = sorted((ios.parent / "assets/avatars/catalog").glob("*.json"))
+expected = []
+for path in catalog:
+    model = json.loads(path.read_text())
+    expected.append(f"{model['slot']} {model['id']} ff{model['palette']['bg'][1:].lower()} {model['mode']}")
+if len(expected) != 54:
+    raise SystemExit("共享角色清单不完整")
+
+with tempfile.TemporaryDirectory(dir="/tmp", prefix="docklet-atlas-") as directory:
+    tmp = Path(directory)
+    classes = tmp / "classes"
+    output = tmp / "output"
+    output.mkdir()
+    common = [java, "-XX:ActiveProcessorCount=1", "-XX:+UseSerialGC", "-Djava.awt.headless=true",
+              f"-Djava.io.tmpdir={tmp}"]
+    classpath = os.pathsep.join(map(str, runtime))
+    subprocess.run([*common, "-Xmx320m", "-cp", os.pathsep.join(map(str, compiler)),
+                    "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-jvm-target", "21", "-no-reflect",
+                    "-no-stdlib", "-cp", classpath, "-d", classes, ios / "scripts/RoomAtlas.kt"], check=True)
+    report = subprocess.check_output([*common, "-Xmx180m", f"-Djava.library.path={host}",
+                                      "-cp", str(classes) + os.pathsep + classpath, "RoomAtlasKt", output], text=True)
+    if report.splitlines() != expected:
+        raise SystemExit("宿主渲染器与共享目录不一致，请重新构建")
+    changes = []
+    for slot in range(54):
+        for prefix in ("play", "growth"):
+            source = output / f"{prefix}-{slot}.png"
+            target = ios / "Resources/Playroom" / source.name
+            if not source.is_file():
+                raise SystemExit(f"图集未生成 {source.name}")
+            if not target.exists() or target.read_bytes() != source.read_bytes():
+                changes.append((source, target))
+    if changes and not args.write:
+        raise SystemExit("图集与当前渲染不一致 " + ", ".join(src.name for src, _ in changes))
+    for source, target in changes:
+        shutil.copyfile(source, target)
+    subprocess.run([ios / "scripts/check-avatar-assets"], check=True)

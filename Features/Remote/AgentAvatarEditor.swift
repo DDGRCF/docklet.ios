@@ -11,7 +11,8 @@ struct AgentAvatarEditor: View {
     @State private var draft: AgentIdentity
     @State private var controller = AgentAvatarController()
     @State private var tab = 0
-    @State private var expanded = false
+    @State private var category: Int
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var previewStage: Int?
     @State private var yaw: Float = 0
     @State private var zoom: CGFloat = 1
@@ -31,7 +32,9 @@ struct AgentAvatarEditor: View {
         self.onApply = onApply
         let existing = onApply == nil ? store.getOrNull(sessionKey, tool: tool) : initial
         hasCustom = existing != nil
-        _draft = State(initialValue: existing ?? AgentIdentity(tool: tool))
+        let item = existing ?? AgentIdentity(tool: tool)
+        _draft = State(initialValue: item)
+        _category = State(initialValue: item.portrait / 9)
     }
 
     private var angle: Float? {
@@ -60,28 +63,27 @@ struct AgentAvatarEditor: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 18) {
-                    inspector
-                    Picker("avatar.sheet_title", selection: $tab) {
-                        Text("avatar.gallery").tag(0)
-                        Text("avatar.care").tag(1)
-                        Text("avatar.profile").tag(2)
+            GeometryReader { proxy in
+                if proxy.size.width >= 660, proxy.size.height >= 400, !typeSize.isAccessibilitySize {
+                    HStack(alignment: .top, spacing: 24) {
+                        VStack(spacing: 20) {
+                            inspector
+                            playroom
+                        }
+                        .frame(width: min(340, proxy.size.width * 0.4))
+                        ScrollView { controls }
                     }
-                    .pickerStyle(.segmented)
-                    .onChange(of: tab) { _, _ in resetView(); preview = "idle" }
-                    switch tab {
-                    case 1: growthControls
-                    case 2: profile
-                    default: gallery
+                    .padding(20)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 18) {
+                            inspector
+                            controls
+                            playroom
+                        }
+                        .padding(18)
                     }
-                    Button {
-                        showingRoom = true
-                    } label: {
-                        Label("avatar.room", systemImage: "circle.hexagongrid")
-                    }.buttonStyle(.bordered).controlSize(.large)
                 }
-                .padding(18)
             }
             .navigationTitle("avatar.sheet_title")
             .navigationBarTitleDisplayMode(.inline)
@@ -99,8 +101,34 @@ struct AgentAvatarEditor: View {
                 Button("avatar.reset", role: .destructive) { apply(nil) }
             }
         }
+        .presentationSizing(.page)
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
+    }
+
+    private var controls: some View {
+        VStack(spacing: 18) {
+            Picker("avatar.sheet_title", selection: $tab) {
+                Text("avatar.gallery").tag(0)
+                Text("avatar.care").tag(1)
+                Text("avatar.profile").tag(2)
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: tab) { _, _ in resetView(); preview = "idle" }
+            switch tab {
+            case 1: growthControls
+            case 2: profile
+            default: gallery
+            }
+        }
+    }
+
+    private var playroom: some View {
+        Button {
+            showingRoom = true
+        } label: {
+            Label("avatar.room", systemImage: "circle.hexagongrid")
+        }.buttonStyle(.bordered).controlSize(.large)
     }
 
     private var inspector: some View {
@@ -142,40 +170,55 @@ struct AgentAvatarEditor: View {
 
     private var gallery: some View {
         VStack(alignment: .leading, spacing: 14) {
-            ForEach(CabinCatalog.groups.indices, id: \.self) { group in
-                Text(LocalizedStringKey(["avatar.dolls", "avatar.animals", "avatar.blocks", "avatar.cubeDolls"][group]))
-                    .font(.headline)
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: 14) {
-                    ForEach(CabinCatalog.visible(CabinCatalog.groups[group], selected: draft.portrait, expanded: expanded), id: \.self) { slot in
-                        Button {
-                            draft.portrait = slot
-                            resetView()
-                            controller.tap()
-                        } label: {
-                            VStack(spacing: 4) {
-                                AgentAvatar(identity: AgentIdentity(tool: tool, portrait: slot, growth: draft.growth), size: 72)
-                                Text(LocalizedStringKey("avatar." + CabinCatalog.name(slot)))
-                                    .font(.caption.weight(.medium)).lineLimit(2)
+            ScrollViewReader { reader in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(CabinCatalog.sections.indices, id: \.self) { index in
+                            Button(LocalizedStringKey("avatar." + CabinCatalog.sections[index])) {
+                                category = index
+                                reader.scrollTo(index, anchor: .center)
                             }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 7)
-                            .background(draft.portrait == slot ? SidekickStyle.accent.opacity(0.13) : SidekickStyle.surface, in: .rect(cornerRadius: 16))
-                            .overlay(alignment: .topTrailing) {
-                                if draft.portrait == slot {
-                                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.white, SidekickStyle.accent).padding(5)
-                                }
-                            }
+                            .id(index)
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.capsule)
+                            .tint(category == index ? SidekickStyle.accent : .secondary)
+                            .accessibilityAddTraits(category == index ? .isSelected : [])
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(draft.portrait == slot ? .isSelected : [])
                     }
                 }
+                .onAppear { reader.scrollTo(category, anchor: .center) }
             }
-            Button { expanded.toggle() } label: {
-                Text(expanded ? LocalizedStringKey("avatar.fewer") : LocalizedStringKey("avatar.more"))
-                    .frame(maxWidth: .infinity, minHeight: 44)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: typeSize.isAccessibilitySize ? 2 : 3), spacing: 12) {
+                ForEach(CabinCatalog.groups[category], id: \.self) { slot in
+                    portraitButton(slot)
+                }
             }
         }
+    }
+
+    private func portraitButton(_ slot: Int) -> some View {
+        let selected = draft.portrait == slot
+        return Button {
+            draft.portrait = slot
+            resetView()
+            controller.tap()
+        } label: {
+            VStack(spacing: 4) {
+                AgentAvatar(identity: AgentIdentity(tool: tool, portrait: slot, growth: draft.growth), size: 72)
+                Text(LocalizedStringKey("avatar." + CabinCatalog.name(slot)))
+                    .font(.caption.weight(.medium)).lineLimit(2, reservesSpace: true)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 7)
+            .background(selected ? SidekickStyle.accent.opacity(0.13) : SidekickStyle.surface, in: .rect(cornerRadius: 16))
+            .overlay(alignment: .topTrailing) {
+                if selected {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.white, SidekickStyle.accent).padding(5)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var profile: some View {

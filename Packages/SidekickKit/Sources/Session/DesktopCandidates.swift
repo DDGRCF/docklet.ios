@@ -10,8 +10,8 @@ struct DesktopOffer: Identifiable, Hashable {
     init?(_ fields: Fields) {
         id = fields.string("token")
         entry = RemoteEntry(fields.object("entry"), history: true)
-        guard !id.isEmpty, !entry.tool.isEmpty else { return nil }
-        mode = Mode(rawValue: fields.string("mode")) ?? .view
+        guard !id.isEmpty, !entry.tool.isEmpty, let mode = Mode(rawValue: fields.string("mode")) else { return nil }
+        self.mode = mode
     }
 
     func matches(_ query: String) -> Bool {
@@ -42,7 +42,8 @@ struct DesktopCandidates {
         try Task.checkCancellation()
         if let session = response["session"] as? Fields {
             let next = RemoteEntry(session)
-            guard claim, !next.sessionID.isEmpty, next.tool == offer.entry.tool,
+            guard claim, session.flag("live"), !next.sessionID.isEmpty, next.tool == offer.entry.tool,
+                  next.cwd == offer.entry.cwd, next.conversation == offer.entry.conversation,
                   offer.mode == .attach ? (next.isDesktop && next.terminal) : (!next.isDesktop && next.backend == 3)
             else { throw LinkError.invalid }
             return .opened(next)
@@ -77,7 +78,7 @@ struct DesktopTranscript {
 
     mutating func apply(_ page: Fields, conversation: String) throws {
         let rows = page.rows("messages")
-        guard rows.allSatisfy({ $0.string("conversation_id").isEmpty || $0.string("conversation_id") == conversation })
+        guard !conversation.isEmpty, rows.allSatisfy({ $0.string("conversation_id") == conversation })
         else { throw LinkError.invalid }
         if page.number("reset_reason") != 0 { self = Self() }
         var ids = Set(lines.map(\.id))

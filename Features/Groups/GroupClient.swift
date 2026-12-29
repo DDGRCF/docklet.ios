@@ -17,6 +17,19 @@ struct GroupMessage: Identifiable {
     }
 }
 
+struct GroupQuote: Identifiable {
+    let id: Int
+    let author, text: String
+
+    /// 摘录只拼入正文，点名从用户实际编辑的文本单独解析。
+    func quoting(_ body: String) -> String {
+        let excerpt = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            .joined(separator: "\n> ")
+        let prefix = "> [\(author)] \(excerpt)"
+        return body.isEmpty ? prefix : prefix + "\n\n" + body
+    }
+}
+
 struct GroupFile: Identifiable {
     let fields: Fields
     var id: String { fields.string("media_id") }
@@ -38,6 +51,10 @@ struct GroupSession: Identifiable, Equatable {
         state = row.string("state")
         models = row["models"] as? [String] ?? []
         guard !id.isEmpty, !tool.isEmpty, !conversation.isEmpty, !conversation.hasPrefix("_pending_") else { return nil }
+    }
+
+    func isPresent(in sessions: [GroupSession]) -> Bool {
+        sessions.contains { $0.id == id && $0.tool == tool && $0.conversation == conversation }
     }
 
     func matches(_ query: String) -> Bool {
@@ -120,11 +137,11 @@ struct GroupSettings: Equatable {
             selected.allSatisfy(\.valid) && names.count == Set(names).count
     }
 
-    func command(room: AgentRoom?, request: String, profilesSupported: Bool) -> Fields {
+    func command(room: AgentRoom?, request: String) -> Fields {
         var body: Fields = ["action": room == nil ? "create" : "edit", "name": cleanName,
                             "group_id": room?.id ?? "", "revision": String(room?.revision ?? 0),
                             "request_id": request, "members": members]
-        if profilesSupported { body["profiles"] = members.map { profile($0).fields } }
+        body["profiles"] = members.map { profile($0).fields }
         return body
     }
 }
@@ -155,18 +172,21 @@ struct GroupMentions {
         c.isASCII && (c.isLetter || c.isNumber || "_-".contains(c))
     }
 
+    /// 引用、代码、邮箱和路径里的 @ 只属于正文，不改变收件人。
+    private func ignoredRanges(_ text: String) -> [Range<String.Index>] {
+        text.matches(of: #/~~~[\s\S]*?(?:~~~|$)|\x60{3}[\s\S]*?(?:\x60{3}|$)|\x60[^\x60\n]*\x60|(?:^|\n)[ \t]*>[^\n]*|[A-Za-z0-9_.%+-]+@[A-Za-z0-9.-]+\.[A-Za-z0-9-]+|[@＠][^\s@＠]*[\/.][^\s@＠]*/#).map(\.range)
+    }
+
     func ranges(_ text: String) -> [(range: Range<String.Index>, tool: String)] {
         var marks: [(Range<String.Index>, String)] = []
         var previous = text.startIndex
+        var ignored = ignoredRanges(text)[...]
         for match in text.matches(of: #/[@＠]([a-zA-Z0-9_-]*)/#) {
             let start = match.range.lowerBound
             if start < previous { continue }
+            while let first = ignored.first, first.upperBound <= start { ignored = ignored.dropFirst() }
+            if ignored.first?.contains(start) == true { continue }
             let tail = text[match.1.startIndex...]
-            if start != previous, text[start] == "@",
-               tail.prefixMatch(of: #/[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+/#) != nil {
-                let before = text[text.index(before: start)]
-                if asciiWord(before) || "%+".contains(before) { continue }
-            }
             var end = match.range.upperBound
             var tool = match.1.lowercased()
             for (alias, member) in aliases {
@@ -183,15 +203,15 @@ struct GroupMentions {
     }
 
     func query(in text: String, cursor: String.Index) -> Range<String.Index>? {
-        guard let start = text[..<cursor].suffix(49).lastIndex(where: { $0 == "@" || $0 == "＠" }),
+        guard let start = text[..<cursor].suffix(128).lastIndex(where: { $0 == "@" || $0 == "＠" }),
               cursor == text.endIndex || !asciiWord(text[cursor]) else { return nil }
         if start != text.startIndex, text[start] == "@" {
             let before = text[text.index(before: start)]
             if asciiWord(before) || "%+".contains(before) { return nil }
         }
         let word = text[text.index(after: start)..<cursor].lowercased()
-        let candidates = Array(names.keys) + aliases.keys
-        guard !candidates.contains(word), candidates.contains(where: { $0.hasPrefix(word) }) else { return nil }
+        guard word.allSatisfy({ $0.isLetter || $0.isNumber || "_-./".contains($0) }),
+              names[word] == nil, aliases[word] == nil else { return nil }
         return start..<cursor
     }
 }
@@ -216,34 +236,44 @@ struct AgentRoom: Identifiable {
     func avatarKey(_ tool: String) -> String { "\(id)/\(tool)" }
 
     var typing: [String] {
-        guard !run.isEmpty else { return [] }
-        if let current = fields["speakers"] as? [String], !current.isEmpty {
-            return members.filter { current.contains($0) }
-        }
-        let turn = posts.filter { $0.request == run }
-        guard let question = turn.first(where: { $0.kind == "question" }) else { return [] }
-        let invited = question.mentions.isEmpty ? members : question.mentions
-        let answered = invited.filter { tool in turn.contains { $0.author == tool && $0.kind == "answer" } }
-        let speakers: [String]
-        switch stage {
-        case "answer": speakers = invited
-        case "review": speakers = turn.first(where: { $0.kind == "answer" }).map { [$0.author] } ?? []
-        case "summary": speakers = Array(answered.prefix(1))
-        default: return []
-        }
-        return speakers.filter { tool in
-            !turn.contains { $0.author == tool && ($0.kind == stage || (stage != "summary" && $0.kind == "error")) }
-        }
+        guard !run.isEmpty, let speakers = fields["speakers"] as? [String] else { return [] }
+        return members.filter { speakers.contains($0) }
     }
 
-    func targets(_ text: String, selected: Set<String>, names: [String: String] = [:],
-                 allowUnknown: Bool = false) -> [String]? {
-        var result = selected
-        for mark in GroupMentions(names).ranges(text) where !allowUnknown || members.contains(mark.tool) {
-            result.insert(mark.tool)
-        }
+    func targets(_ text: String, names: [String: String] = [:]) -> [String]? {
+        let result = Set(GroupMentions(names).ranges(text).map(\.tool))
         guard result.isSubset(of: members) else { return nil }
         return members.filter { result.contains($0) }
+    }
+
+    func fileSource(_ sessions: [GroupSession]) -> GroupSession? {
+        let profiles = self.profiles
+        let sources = sessions.filter { !$0.cwd.isEmpty }
+        for tool in members {
+            if let profile = profiles[tool], let match = sources.first(where: profile.matches) { return match }
+        }
+        return sources.first
+    }
+
+    func externalSessions(_ sessions: [GroupSession]) -> [GroupSession] {
+        let linked = Set(profiles.values.map(\.sessionID))
+        return sessions.filter { !linked.contains($0.id) }
+    }
+
+    /// 分工只按原始快照提交，不覆盖并发更新的昵称、绑定或其他成员的职责。
+    func rolesCommand(_ edits: [String: String]) -> Fields? {
+        guard Set(edits.keys).isSubset(of: members) else { return nil }
+        var changes: [Fields] = []
+        for tool in members {
+            guard let value = edits[tool] else { continue }
+            let role = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard role.utf8.count <= 512, role.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+            let previous = profiles[tool]?.role ?? ""
+            if previous != role { changes.append(["tool": tool, "previous_role": previous, "role": role]) }
+        }
+        guard !changes.isEmpty else { return nil }
+        return ["action": "roles", "group_id": id, "revision": String(revision),
+                "continue_run_id": run, "role_changes": changes]
     }
 
     func acknowledged(_ request: String) -> GroupMessage? {
@@ -259,11 +289,6 @@ final class GroupClient {
     private(set) var room: AgentRoom?
     private(set) var available: [String] = []
     private(set) var sessions: [GroupSession] = []
-    private(set) var attachmentsSupported = false
-    private(set) var profilesSupported = false
-    private(set) var autoSessionsSupported = false
-    private(set) var listenersSupported = false
-    private(set) var interjectionsSupported = false
     private(set) var busy = false
     private(set) var uploading = false
     private(set) var offline = false
@@ -279,33 +304,27 @@ final class GroupClient {
         loaded = false
     }
 
-    private func capabilities(_ response: Fields) {
-        attachmentsSupported = response.flag("attachments_supported")
-        profilesSupported = response.flag("profiles_supported")
-        autoSessionsSupported = response.flag("auto_sessions_supported")
-        listenersSupported = response.flag("listeners_supported")
-        interjectionsSupported = response.flag("interjections_supported")
+    private func updateDirectory(_ response: Fields) {
         available = response["available"] as? [String] ?? []
         sessions = response.rows("sessions").compactMap(GroupSession.init)
     }
 
     func sendCommand(_ room: AgentRoom, request: String, text: String, targets: [String],
-                     discuss: Bool, names: [String: String]) -> Fields? {
-        guard room.run.isEmpty || interjectionsSupported else { return nil }
-        var body: Fields = ["action": "send", "group_id": room.id, "revision": String(room.revision),
-                            "request_id": request, "text": text, "mentions": targets, "brief": !discuss]
-        if !room.run.isEmpty { body["continue_run_id"] = room.run }
-        if autoSessionsSupported { body["work_sessions"] = true }
-        if listenersSupported {
-            body["allow_listeners"] = discuss
-            let roster: [Fields] = room.members.compactMap { tool in
-                guard let name = names[tool]?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !name.isEmpty, name.utf8.count <= 96, name.lowercased() != tool,
-                      name.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
-                return ["tool": tool, "name": name]
-            }
-            body["display_names"] = roster
+                     discuss: Bool, names: [String: String], references: [GroupSession] = []) -> Fields? {
+        guard text.utf8.count <= 8192, Set(targets).isSubset(of: room.members),
+              references.count <= 3, Set(references.map(\.id)).count == references.count,
+              references.allSatisfy({ $0.isPresent(in: room.externalSessions(sessions)) }) else { return nil }
+        let roster: [Fields] = room.members.compactMap { tool in
+            guard let name = names[tool]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty, name.utf8.count <= 96, name.lowercased() != tool,
+                  name.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+            return ["tool": tool, "name": name]
         }
+        var body: Fields = ["action": "send", "group_id": room.id, "revision": String(room.revision),
+                            "request_id": request, "text": text, "mentions": targets, "brief": !discuss,
+                            "display_names": roster, "allow_listeners": discuss]
+        if !room.run.isEmpty { body["continue_run_id"] = room.run }
+        if !references.isEmpty { body["reference_session_ids"] = references.map(\.id) }
         return body
     }
 
@@ -324,7 +343,7 @@ final class GroupClient {
               current.revision >= (room?.revision ?? target.revision),
               let profile = current.profiles[tool] else { return nil }
         room = current
-        capabilities(response)
+        updateDirectory(response)
         return sessions.first(where: profile.matches)
     }
 
@@ -346,7 +365,7 @@ final class GroupClient {
             } else {
                 rooms = response.rows("groups").map { AgentRoom(fields: $0) }.sorted { $0.updated > $1.updated }
             }
-            capabilities(response)
+            updateDirectory(response)
             loaded = true
             offline = false
         } catch {
@@ -371,7 +390,7 @@ final class GroupClient {
         do {
             var body = command
             if let upload {
-                guard let channel, attachmentsSupported, command.string("action") == "send",
+                guard let channel, command.string("action") == "send",
                       command.string("group_id") == room?.id else { throw LinkError.invalid }
                 let sent = room?.acknowledged(command.string("request_id"))
                 let keys: [String]
@@ -398,7 +417,7 @@ final class GroupClient {
                 room = next
                 loaded = true
             }
-            capabilities(response)
+            updateDirectory(response)
             offline = false
             return true
         } catch {

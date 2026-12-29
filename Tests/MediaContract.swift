@@ -8,6 +8,8 @@ import Foundation
     var sent: String?
     var saved = Data()
     var digest = ""
+    var totalSize: Int?
+    var onRead: (@MainActor () async throws -> Void)?
 
     func call(_ kind: String, _ body: Fields, _ response: String) async throws -> Fields {
         switch kind {
@@ -28,9 +30,12 @@ import Foundation
                     "sha256_plain": digest]
         case "get_media":
             reads += 1
+            let callback = onRead
+            onRead = nil
+            try await callback?()
             let offset = body.number("offset")
             let end = min(saved.count, offset + body.number("limit"))
-            return ["media_id": body.string("media_id"), "mime_type": "image/png", "total_size": String(saved.count),
+            return ["media_id": body.string("media_id"), "mime_type": "image/png", "total_size": String(totalSize ?? saved.count),
                     "data": saved[offset..<end].base64EncodedString(), "next_offset": String(end),
                     "eof": end == saved.count, "sha256_plain": digest]
         case "input": sent = body.string("text"); return [:]
@@ -41,6 +46,7 @@ import Foundation
 
 @main struct MediaContract {
     @MainActor static func main() async throws {
+        try await workspaceFileContract()
         let channel = MediaChannel()
         let downloads = VerifiedDownloads()
         let chat = RemoteChat(entry: RemoteEntry(["id": "s", "tool": "test", "backend": 3]), link: channel,
@@ -71,32 +77,40 @@ import Foundation
         try await chat.transfer(data, name: "test.png")
         chat.progress = nil
         precondition(channel.chunks == 2 && channel.saved == data && channel.sent == nil)
-        precondition(chat.draft == "看这张图\n@.docklet/attachments/test.png ")
-        let original = chat.draft
+        precondition(chat.draft == "看这张图" && chat.message.files == [".docklet/attachments/test.png"])
+        let original = "看这张图\n@.docklet/attachments/test.png "
         chat.send()
         while chat.busy { await Task.yield() }
         precondition(channel.sent == original && chat.draft.isEmpty)
         var records: [DownloadItem] = []
         chat.saveDownload = { records.append($0) }
-        chat.download("m", name: "test.png", expected: Data([0]))
-        while chat.busy { await Task.yield() }
-        precondition(chat.error != nil && chat.preview == nil)
+        do {
+            _ = try await chat.download("m", name: "test.png", expected: Data([0]))
+            fatalError("Mismatched hash accepted")
+        } catch LinkError.invalid {}
+        channel.totalSize = 48 * 1024 * 1024 + 1
+        do {
+            _ = try await chat.download("m", name: "test.png", expected: Data())
+            fatalError("Oversized download accepted")
+        } catch LinkError.limit {}
+        channel.totalSize = nil
         do {
             _ = try await chat.readMedia("m", expected: Data(), limit: 512 * 1024)
             fatalError("Automatic preview exceeded budget")
         } catch LinkError.limit {}
         precondition(records.isEmpty)
         let inline = try await chat.readMedia("m", expected: Data(), limit: 6 * 1024 * 1024)
-        precondition(inline.data == data && chat.preview == nil && !chat.busy && chat.progress == nil)
+        precondition(inline.data == data && chat.error == nil && !chat.busy && chat.progress == nil)
         let before = channel.reads
-        chat.download("m", name: "test", expected: Data())
-        while chat.busy { await Task.yield() }
-        guard let url = chat.preview else { fatalError("Preview unavailable") }
-        precondition(channel.reads == before)
+        var updates: [Int] = []
+        var first: PreviewDownload? = try await chat.download("m", name: "test", expected: Data()) { done, total in
+            precondition(total == data.count)
+            updates.append(done)
+        }
+        let url = first!.url
+        precondition(channel.reads == before && updates == [data.count] && first?.mime == "image/png")
         let received = try Data(contentsOf: url)
         precondition(url.lastPathComponent == "test.png" && received == data)
-        chat.clearPreview()
-        precondition(!FileManager.default.fileExists(atPath: url.path))
         precondition(records.count == 1 && records[0].size == data.count && records[0].name == "test.png")
         let other = MediaCache(downloads: downloads)
         let copy = try await other.read("m", expected: inline.hash, limit: data.count, channel: channel)
@@ -108,10 +122,16 @@ import Foundation
         precondition(VerifiedDownloads().lookup("m", hash: inline.hash, limit: data.count) == nil)
         downloads.clear()
         precondition(downloads.lookup("m", hash: inline.hash, limit: data.count) == nil)
-        chat.download("m", name: "test.png", expected: records[0].hash, reload: true)
-        while chat.busy { await Task.yield() }
-        precondition(channel.reads == before + 2 && records.count == 2 && chat.preview != nil)
-        chat.clearPreview()
+        updates.removeAll()
+        let second = try await chat.download("m", name: "../test.png", expected: records[0].hash, reload: true) { done, total in
+            precondition(total == data.count && !chat.busy && chat.progress == nil)
+            updates.append(done)
+        }
+        precondition(channel.reads == before + 2 && records.count == 2 && updates == [1024 * 1024, data.count])
+        precondition(first?.url != second.url && FileManager.default.fileExists(atPath: url.path))
+        first = nil
+        precondition(!FileManager.default.fileExists(atPath: url.deletingLastPathComponent().path))
+        precondition(FileManager.default.fileExists(atPath: second.url.path))
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -133,6 +153,40 @@ import Foundation
         task.cancel()
         await task.value
         precondition(batch.cancelled && batch.completed.isEmpty && records.count == 3)
+        let cancelled = Task {
+            try await chat.download("cancelled", name: "test", expected: inline.hash) { done, total in
+                if done == total { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+        }
+        do { _ = try await cancelled.value; fatalError("Cancelled preview accepted") } catch is CancellationError {}
+        precondition(downloads.lookup("cancelled", hash: inline.hash, limit: data.count) == nil)
+        channel.onRead = {
+            chat.disconnect()
+            await chat.load(channel)
+        }
+        do {
+            _ = try await chat.download("stale", name: "test", expected: inline.hash) { _, _ in fatalError("Late progress") }
+            fatalError("Late reply accepted")
+        } catch is CancellationError {}
+        channel.onRead = {
+            channel.dispatch(["session_id": "s", "event_seq": "1", "reset": true])
+            throw LinkError.timeout
+        }
+        do {
+            _ = try await chat.download("reset", name: "test", expected: inline.hash)
+            fatalError("Late failure accepted")
+        } catch is CancellationError {}
+        precondition(records.count == 3 && chat.error == nil)
+        let upload = FileTransfer(name: "upload.jpg", uploading: true, total: 2048, completed: 10)
+        chat.progress = upload
+        chat.saveDownload = nil
+        let independent = try await chat.download("m", name: "test", expected: inline.hash)
+        precondition(chat.progress?.id == upload.id && chat.progress?.completed == 10 && !chat.busy)
+        precondition(chat.transfers.first?.uploading == false && chat.transfers.first?.reference == "m")
+        precondition(chat.transfers.first?.total == data.count && chat.transfers.first?.hash == inline.hash)
+        chat.disconnect()
+        precondition(FileManager.default.fileExists(atPath: independent.url.path))
+        precondition(FileManager.default.fileExists(atPath: second.url.path))
         print("Batch download filtering, cancellation, partial failure and collision passed")
         print("Media rejection, cancellation, chunked upload, explicit send and checked preview passed")
     }

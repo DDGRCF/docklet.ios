@@ -15,23 +15,14 @@ enum CabinSprites {
         return image.cropping(to: CGRect(x: 384 * stage, y: 0, width: 384, height: 384))
     }
 
-    static func signature(_ slot: Int) -> String {
-        switch slot {
-        case 1, 9...14, 17, 25, 26, 34, 35: "spin"
-        case 4, 18, 27, 33: "search"
-        case 5, 8, 16, 23, 28, 32: "shy"
-        case 3, 6, 19, 20, 22, 29, 30: "wave"
-        default: "jump"
-        }
-    }
-
     static func signatureMark(_ slot: Int) -> String {
         switch slot {
-        case 0, 1, 9, 10, 14, 24: "flame.circle.fill"
-        case 4, 7, 12, 18, 26, 27, 33: "bolt.circle.fill"
-        case 5, 6, 23, 28, 30, 32: "heart.circle.fill"
+        case 9, 10, 14, 24, 42, 44: "flame.circle.fill"
+        case 7, 12, 26, 33, 36, 52: "bolt.circle.fill"
+        case 0, 1, 5, 23, 28, 32, 45, 46, 50: "heart.circle.fill"
         case 13, 17, 34: "drop.circle.fill"
         case 19, 29: "music.note"
+        case 2, 6, 30, 37, 47, 51: "pawprint.circle.fill"
         default: "star.circle.fill"
         }
     }
@@ -56,13 +47,15 @@ enum CabinSprites {
 
     static func clip(_ action: String) -> CabinClip {
         switch action {
-        case "thinking", "working", "read", "search", "summarizing", "approval", "question", "watching": .focus
+        case "thinking", "working", "read", "coffee", "search", "summarizing", "approval", "question", "watching": .focus
         case "jump", "clap", "celebrate", "done", "laugh", "bow", "nod", "stretch": .catchBall
         case "wave", "salute", "peek_right", "proud": .waveRight
         case "peek", "love", "confused": .waveLeft
         case "spin", "dance", "party": .orbit
         case "shy", "surprised", "scared", "failed": .earLeft
+        case "sleep_yawn": .earRight
         case "walk": .walkLeft
+        case "signature": .signature
         default: .idle
         }
     }

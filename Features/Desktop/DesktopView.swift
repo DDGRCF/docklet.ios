@@ -19,6 +19,7 @@ struct DesktopView: View {
     @State private var last = CGSize.zero
     @State private var forget = false
     @State private var chooseAgain = false
+    @State private var interactive = false
 
     var body: some View {
         NavigationStack {
@@ -30,7 +31,10 @@ struct DesktopView: View {
                             DisplaySurface(peer: peer).allowsHitTesting(false)
                             if let error = session.error {
                                 VStack(spacing: 18) {
+                                    Image(systemName: "display.trianglebadge.exclamationmark").font(.largeTitle)
                                     Text(error).multilineTextAlignment(.center)
+                                    Button("重新连接") { restart(choose: false) }.buttonStyle(.borderedProminent)
+                                    Button("在电脑上重新选择来源") { restart(choose: true) }.buttonStyle(.bordered)
                                     Button("返回共享选项") { reset() }.buttonStyle(.bordered)
                                 }.padding().foregroundStyle(.white)
                             } else if !session.live {
@@ -42,7 +46,7 @@ struct DesktopView: View {
                         if let issue = session.inputError { Text(issue).font(.footnote).foregroundStyle(.red) }
                         if session.live { controls(session) }
                     }
-                    .task { await session.run() }
+                    .task(id: ObjectIdentifier(session)) { await session.run() }
                 } else {
                     VStack(spacing: 18) {
                         Image(systemName: "display.2").font(.system(size: 46)).foregroundStyle(SidekickStyle.accent)
@@ -84,9 +88,16 @@ struct DesktopView: View {
 
     private func start(_ interactive: Bool) {
         guard chat.connected, phase == .active else { return }
+        self.interactive = interactive
         let receiver = DesktopPeer()
         peer = receiver
         session = DesktopSession(peer: receiver, link: chat.link, interact: interactive, chooseAgain: chooseAgain)
+    }
+
+    private func restart(choose: Bool) {
+        reset()
+        chooseAgain = choose
+        start(interactive)
     }
 
     private func reset() {
@@ -150,7 +161,7 @@ struct DesktopView: View {
                     TextField("输入到电脑", text: $text)
                         .autocorrectionDisabled().textInputAutocapitalization(.never)
                     Button("发送") {
-                        if session.send("t " + text) { text = "" }
+                        if self.session === session && phase == .active && session.send("t " + text) { text = "" }
                     }.disabled(text.isEmpty || text.utf8.count > 256)
                 }.padding(10).background(SidekickStyle.surface, in: .rect(cornerRadius: 12))
                 if text.utf8.count > 256 { Text("每次最多发送 256 字节").font(.caption) }

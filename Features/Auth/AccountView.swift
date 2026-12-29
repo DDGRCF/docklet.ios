@@ -5,6 +5,7 @@ struct AccountView: View {
     @Bindable var account: AccountModel
     @Environment(\.webAuthenticationSession) private var browser
     @Environment(\.scenePhase) private var phase
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var demo = false
     @State private var code = ""
 
@@ -14,34 +15,52 @@ struct AccountView: View {
             case .stations:
                 StationsView(account: account)
             default:
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 24) {
-                        switch account.screen {
-                        case .login:
-                            login
-                        case .verify(_, let secret):
-                            verification(secret)
-                        case .recovery(let codes, _):
-                            recovery(codes)
-                        case .stations:
-                            EmptyView()
+                GeometryReader { bounds in
+                    let wide = bounds.size.width >= 840 && !typeSize.isAccessibilitySize
+                    let layout = wide
+                        ? AnyLayout(HStackLayout(spacing: 64))
+                        : AnyLayout(VStackLayout(spacing: 28))
+                    ScrollView {
+                        layout {
+                            identity
+                            VStack(alignment: .leading, spacing: 24) {
+                                switch account.screen {
+                                case .login:
+                                    login
+                                case .verify(_, let secret):
+                                    verification(secret)
+                                case .recovery(let codes, _):
+                                    recovery(codes)
+                                case .stations:
+                                    EmptyView()
+                                }
+                                if let message = account.error {
+                                    Label(message, systemImage: "exclamationmark.circle")
+                                        .accessibilityIdentifier("loginError")
+                                        .foregroundStyle(.red)
+                                        .font(.subheadline)
+                                }
+                                if account.busy { ProgressView().frame(maxWidth: .infinity) }
+                            }
+                            .disabled(account.busy)
+                            .frame(maxWidth: 400, alignment: .leading)
+                            .padding(wide ? 32 : 0)
+                            .background {
+                                if wide {
+                                    RoundedRectangle(cornerRadius: 32, style: .continuous)
+                                        .fill(SidekickStyle.surface)
+                                        .shadow(color: SidekickStyle.ink.opacity(0.08), radius: 28, y: 12)
+                                }
+                            }
                         }
-                        if let message = account.error {
-                            Label(message, systemImage: "exclamationmark.circle")
-                                .accessibilityIdentifier("loginError")
-                                .foregroundStyle(.red)
-                                .font(.subheadline)
-                        }
-                        if account.busy { ProgressView().frame(maxWidth: .infinity) }
+                        .frame(maxWidth: wide ? 960 : 440)
+                        .padding(.horizontal, 28)
+                        .padding(.vertical, 24)
+                        .frame(maxWidth: .infinity)
                     }
-                    .disabled(account.busy)
-                    .frame(maxWidth: 440, alignment: .leading)
-                    .padding(.horizontal, 28)
-                    .padding(.vertical, 24)
-                    .frame(maxWidth: .infinity)
+                    .defaultScrollAnchor(.center, for: .alignment)
+                    .scrollDismissesKeyboard(.interactively)
                 }
-                .defaultScrollAnchor(.center, for: .alignment)
-                .scrollDismissesKeyboard(.interactively)
                 .background(SidekickStyle.paper)
                 .toolbar {
                     ToolbarItem(placement: .primaryAction) {
@@ -61,7 +80,7 @@ struct AccountView: View {
         }
     }
 
-    @ViewBuilder private var login: some View {
+    private var identity: some View {
         VStack(spacing: 12) {
             ConnectionMark()
             Text("Docklet")
@@ -69,8 +88,11 @@ struct AccountView: View {
             Text("连接工作站，继续开发会话")
                 .font(.body).foregroundStyle(.secondary)
         }
+        .multilineTextAlignment(.center)
         .frame(maxWidth: .infinity)
-        .padding(.bottom, 12)
+    }
+
+    @ViewBuilder private var login: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("中继地址").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
             HStack(spacing: 12) {
@@ -92,7 +114,8 @@ struct AccountView: View {
             Button {
                 Task {
                     await account.login { url in
-                        try await browser.authenticate(using: url, callbackURLScheme: "sidekick")
+                        try await browser.authenticate(using: url, callback: .customScheme(LoginAttempt.callbackScheme),
+                                                       additionalHeaderFields: [:])
                     }
                 }
             } label: {
@@ -106,6 +129,7 @@ struct AccountView: View {
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("githubLogin")
+            .keyboardShortcut(.defaultAction)
             Button("浏览离线示例") { demo = true }
                 .font(.subheadline.weight(.medium))
                 .frame(maxWidth: .infinity, minHeight: 44)

@@ -3,6 +3,6 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build
 xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library \
-    Packages/SidekickKit/Sources/{Domain/RelayTypes,Transport/RelayClient}.swift \
-    Tests/RelayContract.swift -o build/relay-contract
+    Packages/SidekickKit/Sources/{Domain/RelayTypes,Domain/FrameFields,Domain/RemoteEntry,Domain/AlertDestination,Session/ChatChannel,Transport/RelayClient,Transport/DeviceRelay}.swift \
+    Tests/{DeviceRelayContract,RelayContract}.swift -o build/relay-contract
 build/relay-contract

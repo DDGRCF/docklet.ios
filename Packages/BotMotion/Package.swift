@@ -5,7 +5,7 @@ let package = Package(
     name: "BotMotion",
     products: [.library(name: "BotMotion", targets: ["BotMotion"])],
     targets: [
-        .target(name: "BotMotion", resources: [.process("Resources")]),
+        .target(name: "BotMotion", exclude: ["Resources"]),
         .testTarget(name: "BotMotionTests", dependencies: ["BotMotion"])
     ]
 )

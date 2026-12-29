@@ -14,6 +14,7 @@ struct GroupDecisionWindow {
     private var cursor = 0
     private var histories: [String: [Turn]] = [:]
     private(set) var listeners: Set<String> = []
+    private(set) var discarded = false
 
     // 只有本页 send 的成功回执能创建窗口。断线补读和幂等重试均不认领过去的问题。
     mutating func accept(previous: AgentRoom, current: AgentRoom, request: String,
@@ -39,6 +40,7 @@ struct GroupDecisionWindow {
     }
 
     mutating func observe(_ room: AgentRoom, configured: Set<String>) -> [String: [Turn]] {
+        discarded = false
         guard !request.isEmpty else { return [:] }
         guard room.id == roomID, room.members == members, room.stage != "stopped", room.stage != "interrupted" else {
             self = Self()
@@ -62,9 +64,10 @@ struct GroupDecisionWindow {
                     guard let newline = body.firstIndex(of: "\n") else { continue }
                     body = body[newline...].trimmingCharacters(in: .whitespacesAndNewlines)
                 }
-                guard !body.isEmpty, body != "NO_REPLY" else { continue }
+                guard !body.isEmpty, body != "NO_REPLY", body != "NO_REPLY_END" else { continue }
             }
             guard !body.isEmpty, body.utf16.count <= 4096, !body.contains(".docklet/attachments/") else {
+                discarded = true
                 for tool in listeners { histories[tool] = nil }
                 changed = false
                 continue

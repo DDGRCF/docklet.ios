@@ -7,14 +7,26 @@ struct TerminalPane: View {
     let pipe: PTYStream
     let side: Bool
     let collapsed: Bool
-    @AppStorage("terminal.fontSize") private var fontSize = 13.0
+    @AppStorage("docklet.terminal.fontSize") private var fontSize = 13.0
     @State private var confirmDetach = false
     @State private var controls = TerminalControls()
 
     var body: some View {
         VStack(spacing: 0) {
-            tabs
+            if chat.sharedPTY != nil {
+                HStack {
+                    Label("共享终端", systemImage: "terminal").font(.subheadline)
+                    Spacer()
+                    Button("切回对话", systemImage: "xmark") {
+                        chat.perform { try await chat.setSharedTerminal(false) }
+                    }.buttonStyle(MessageButtonStyle()).labelStyle(.iconOnly).disabled(chat.busy)
+                }.padding(.leading, 14)
+            } else { tabs }
             ZStack {
+                if let shared = chat.sharedPTY {
+                    TerminalSurface(pipe: shared, controls: controls, active: chat.canWrite, fontSize: $fontSize)
+                        .id(ObjectIdentifier(shared))
+                }
                 ForEach(space.terminalTabs.opened, id: \.entry.id) { tab in
                     if let stream = tab.pty {
                         let selected = tab === chat
@@ -63,7 +75,7 @@ struct TerminalPane: View {
         .confirmationDialog("断开其他终端的连接？独立 Shell 中运行的任务可能会结束。", isPresented: $confirmDetach, titleVisibility: .visible) {
             Button("断开其他标签", role: .destructive) { space.terminalTabs.close(except: chat) }
         }
-        .sheet(item: $chat.panel) { panel in ChatTools(panel: panel, chat: chat, space: space) }
+        .sheet(item: Binding<ChatPanel?>(get: { chat.sharedPTY == nil ? chat.panel : nil }, set: { if chat.sharedPTY == nil { chat.panel = $0 } })) { panel in ChatTools(panel: panel, chat: chat, space: space) }
     }
 
     private var tabs: some View {
@@ -226,7 +238,7 @@ private struct TerminalSurface: UIViewRepresentable {
         func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
             if source.isUserInteractionEnabled { pipe.measure(cols: newCols, rows: newRows) }
         }
-        func send(source: TerminalView, data: ArraySlice<UInt8>) { pipe.write(Data(data)) }
+        func send(source: TerminalView, data: ArraySlice<UInt8>) { if source.isUserInteractionEnabled { pipe.write(Data(data)) } }
         func bell(source: TerminalView) { UISelectionFeedbackGenerator().selectionChanged() }
         func setTerminalTitle(source: TerminalView, title: String) {}
         func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}

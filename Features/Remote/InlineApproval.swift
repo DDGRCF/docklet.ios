@@ -8,8 +8,7 @@ struct InlineApproval: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var contentHeight: CGFloat = 180
     @State private var collapsed = false
-    @State private var showingFeedback = false
-    @State private var feedback = ""
+    @Bindable var draft: RequestDraft
 
     private var id: String { item.string("request_id") }
     private var options: [Fields] { item.rows("approval_options") }
@@ -69,11 +68,11 @@ struct InlineApproval: View {
                 .frame(minHeight: 48).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityIdentifier("pendingRequest")
+            .accessibilityIdentifier("approvalDetails")
             .accessibilityValue(collapsed ? NSLocalizedString("已收起", comment: "") : NSLocalizedString("已展开", comment: ""))
-            if !collapsed {
-                Button("补充反馈", systemImage: showingFeedback || !feedback.isEmpty ? "text.bubble.fill" : "text.bubble") {
-                    showingFeedback.toggle()
+            if !collapsed && chat.entry.tool.lowercased() == "claude" && options.contains(where: { $0.string("id") == "decline" }) {
+                Button("补充反馈", systemImage: draft.showingFeedback || !draft.feedback.isEmpty ? "text.bubble.fill" : "text.bubble") {
+                    draft.showingFeedback.toggle()
                 }
                 .labelStyle(.iconOnly).buttonStyle(MessageButtonStyle())
                 .accessibilityIdentifier("approvalFeedback")
@@ -95,8 +94,8 @@ struct InlineApproval: View {
                     .font(.caption.monospaced()).foregroundStyle(.secondary)
                     .accessibilityLabel(String(format: NSLocalizedString("会话目录 %@", comment: ""), chat.entry.cwd))
             }
-            if showingFeedback {
-                TextField("补充反馈（可选）", text: $feedback, axis: .vertical)
+            if draft.showingFeedback {
+                TextField("补充反馈（可选）", text: $draft.feedback, axis: .vertical)
                     .font(.callout).lineLimit(1...3).accessibilityIdentifier("approvalFeedbackField")
                     .padding(12).background(.primary.opacity(0.05), in: .rect(cornerRadius: 12))
             }
@@ -123,8 +122,8 @@ struct InlineApproval: View {
             let option = options[index]
             let key = option.string("id")
             let label = option.string("label").isEmpty ? key : option.string("label")
-            let once = ["once", "allow_once", "accept_once", "approve_once"].contains(key)
-            let deny = ["deny", "reject", "decline"].contains(key)
+            let once = key == "accept"
+            let deny = key == "decline"
             if previews.count > 1 && !option.string("preview").isEmpty {
                 ApprovalCommand(value: option.string("preview"))
             }
@@ -132,7 +131,7 @@ struct InlineApproval: View {
                 Text(verbatim: option.string("description")).font(.footnote).foregroundStyle(.secondary)
             }
             Button {
-                chat.reply(to: id, response: ["approval": ["decision": key, "feedback": feedback]], confirmation: label)
+                chat.reply(to: id, response: ["approval": ["decision": key, "feedback": deny ? draft.feedback : ""]], confirmation: label)
             } label: {
                 HStack(spacing: 5) {
                     if once || deny { Image(systemName: once ? "checkmark" : "xmark").font(.caption.bold()) }
@@ -157,7 +156,7 @@ struct InlineApproval: View {
 
 private struct ApprovalCommand: View {
     let value: String
-    @State private var expanded = false
+    @Environment(PreviewRouter.self) private var previews
     @State private var copied = false
 
     var body: some View {
@@ -167,8 +166,20 @@ private struct ApprovalCommand: View {
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 .padding(.vertical, 2)
-            Button("展开预览", systemImage: "arrow.up.left.and.arrow.down.right") { expanded = true }
-                .accessibilityIdentifier("expandApprovalCommand")
+            Button("展开预览", systemImage: "arrow.up.left.and.arrow.down.right") {
+                previews.show(NSLocalizedString("审批预览", comment: "")) {
+                    ScrollView {
+                        Text(verbatim: value).font(.body.monospaced()).lineSpacing(5).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading).padding()
+                    }
+                    .toolbar {
+                        ToolbarItem(placement: .primaryAction) {
+                            CopyCodeButton(code: value)
+                        }
+                    }
+                }
+            }
+            .accessibilityIdentifier("expandApprovalCommand")
             Button(copied ? NSLocalizedString("已复制", comment: "") : NSLocalizedString("复制预览", comment: ""), systemImage: copied ? "checkmark" : "doc.on.doc") {
                 UIPasteboard.general.string = value
                 copied = true
@@ -182,15 +193,5 @@ private struct ApprovalCommand: View {
         .labelStyle(.iconOnly).buttonStyle(MessageButtonStyle(size: 14))
         .padding(.leading, 12).padding(.trailing, 4).padding(.vertical, 3)
         .foregroundStyle(.white).background(SidekickStyle.editor, in: .rect(cornerRadius: 14))
-        .sheet(isPresented: $expanded) {
-            NavigationStack {
-                ScrollView {
-                    Text(verbatim: value).font(.body.monospaced()).lineSpacing(5).textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading).padding()
-                }
-                .navigationTitle("审批预览").navigationBarTitleDisplayMode(.inline)
-                .toolbar { Button("完成") { expanded = false }.accessibilityIdentifier("closeApprovalCommand") }
-            }
-        }
     }
 }

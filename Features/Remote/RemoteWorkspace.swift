@@ -35,8 +35,10 @@ final class RemoteWorkspace: Identifiable {
     var folders: [String] = []
     var capabilities: [String] = []
     var live: [RemoteEntry] = []
-    var history: [RemoteEntry] = []
-    var page = ""
+    private var historyPages = HistoryPages()
+    private let resumer = HistoryResumer()
+    var history: [RemoteEntry] { historyPages.entries }
+    var page: String { historyPages.page }
     var error: String?
     var busy = false
     private(set) var disconnectRevision = 0
@@ -58,7 +60,7 @@ final class RemoteWorkspace: Identifiable {
         }
     }
     var scope = 0
-    private var drafts: [String: String] = [:]
+    private var drafts: [String: MessageDraft] = [:]
     private var closing = false
     private var generation = 0
 
@@ -67,7 +69,7 @@ final class RemoteWorkspace: Identifiable {
         self.station = station
         avatars = AgentIdentities(stationId: station.id)
         let identity = [account.address, account.session?.tokens.device_id ?? "", station.id].joined(separator: "\u{0}")
-        let key = "projects." + Data(SHA256.hash(data: Data(identity.utf8))).base64EncodedString()
+        let key = "docklet.projects." + Data(SHA256.hash(data: Data(identity.utf8))).base64EncodedString()
         projectKey = key
         projects = UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode(SessionProjects.self, from: $0) } ?? SessionProjects()
     }
@@ -75,12 +77,10 @@ final class RemoteWorkspace: Identifiable {
     #if DEBUG
     func useFixture(_ fixture: any ChatChannel) {
         link = fixture
-        capabilities = ["desktop_preview_v5"]
-        if ProcessInfo.processInfo.arguments.contains("-test-groups") { capabilities.append("agent_group_v1") }
+        capabilities = WorkstationProtocol.required + ["desktop_preview_v5"]
         if ProcessInfo.processInfo.arguments.contains("-test-desktop-sessions") {
             capabilities += ["desktop_sessions_v1", "native_pty_v1", "pi_terminal_return_v1"]
         }
-        if ProcessInfo.processInfo.arguments.contains("-test-queue") { capabilities.append("input_delivery_v1") }
         if ProcessInfo.processInfo.arguments.contains("-test-terminal") {
             capabilities.append("native_pty_v1")
             folders = ["/workspace/Docklet"]
@@ -105,6 +105,7 @@ final class RemoteWorkspace: Identifiable {
                 guard let self, self.link === channel else { return }
                 self.link = nil
                 self.generation += 1
+                self.refreshing = false
                 self.disconnectRevision += 1
                 self.terminalTabs.close(except: self.sideTerminal ?? self.chat)
                 self.chat?.disconnect()
@@ -123,11 +124,10 @@ final class RemoteWorkspace: Identifiable {
         defer { busy = false }
         do {
             let device = try await account.credentials()
-            guard let pin = device.pins?[station.id] else { throw LinkError.handshake }
+            guard let pin = device.pins[station.id] else { throw LinkError.handshake }
             try await open(device: device, pin: pin, secret: nil)
             error = nil
             if let chat, let link {
-                chat.deliverySupported = capabilities.contains("input_delivery_v1")
                 await chat.load(link)
                 if self.link === link { await sideTerminal?.load(link) }
             }
@@ -150,23 +150,22 @@ final class RemoteWorkspace: Identifiable {
 
     func refresh(more: Bool = false, quietly: Bool = false) async {
         guard let link, !quietly || !refreshing else { return }
+        guard !more || (scope != 0 && !page.isEmpty && !refreshing) else { return }
         refreshing = true
         generation += 1
         let current = generation
-        defer { if current == generation || link !== self.link { refreshing = false } }
+        defer { if current == generation { refreshing = false } }
         let historyMode = scope != 0
         if !quietly { error = nil }
         do {
             if historyMode {
-                let result = try await link.call("list_history", ["limit": 50, "page_token": more ? page : ""], "history")
-                guard current == generation, self.link === link, !Task.isCancelled else { return }
-                let entries = result.rows("entries").map { RemoteEntry($0, history: true) }
-                var seen = Set<String>()
-                history = ((more ? history : []) + entries).filter { !$0.conversation.isEmpty && seen.insert($0.id).inserted }
-                page = result.string("next_page_token")
+                let token = more ? page : ""
+                let result = try await link.call("list_history", ["limit": 100, "page_token": token], "history")
+                guard current == generation, scope != 0, self.link === link, !Task.isCancelled else { return }
+                try historyPages.apply(result, token: token)
             } else {
                 let result = try await link.call("list_sessions", [:], "sessions")
-                guard current == generation, self.link === link, !Task.isCancelled else { return }
+                guard current == generation, scope == 0, self.link === link, !Task.isCancelled else { return }
                 for (tool, quota) in result.object("tool_quotas") {
                     if let value = quota as? Fields { rememberQuota(value, tool: tool) }
                 }
@@ -183,13 +182,21 @@ final class RemoteWorkspace: Identifiable {
     }
 
     func select(_ item: RemoteEntry?) {
+        var pendingDraft: (key: String, message: MessageDraft)?
+        if let item, let chat, chat.entry.id == item.id, chat.entry.tool == item.tool,
+           chat.entry.instance == item.instance, chat.entry.terminal == item.terminal,
+           chat.entry.cwd == item.cwd, !chat.closed {
+            let conversation = item.conversation.hasPrefix("_pending_") ? "" : item.conversation
+            if chat.conversation == conversation { return }
+            // 列表可能先于订阅事件返回正式编号，直接重选同一实例也要保留还在编辑的临时草稿。
+            if chat.conversation.isEmpty, !item.terminal, !item.sessionID.isEmpty {
+                pendingDraft = (draftKey(chat.entry), chat.savedDraft)
+            }
+        }
         let native = supportsPTY && item?.terminal == true && link != nil
         sideTerminal = nil
         if !native { terminalTabs.close() }
-        if let old = chat {
-            drafts[old.entry.id] = old.draft
-            if old.pty == nil { old.leave() }
-        }
+        if let old = chat, old.pty == nil { old.leave() }
         chat = nil
         guard let item, let link else { return }
         if native {
@@ -197,13 +204,13 @@ final class RemoteWorkspace: Identifiable {
             return
         }
         let next = RemoteChat(entry: item, link: link, downloads: downloads)
-        next.deliverySupported = capabilities.contains("input_delivery_v1")
         if let library = account.library {
             next.saveDownload = { [station] item in try library.saveDownload(item, station: station.id) }
         }
         if !item.sessionID.isEmpty && !item.terminal {
-            let alerts = account.session == nil ? nil : SessionAlerts(
-                tool: item.tool, stationId: station.id, convId: item.conversation, sid: item.sessionID)
+            let alerts = account.session.map {
+                SessionAlerts(device: $0, stationID: station.id, entry: item)
+            }
             // 同轮只记最后一次有效操作。断开、任务失败和切换对话都不结算。
             var habit: (conversation: String, action: String)?
             next.toolSucceeded = { [weak next] action in
@@ -223,24 +230,30 @@ final class RemoteWorkspace: Identifiable {
             next.sessionUpdated = { [weak self, weak next] row in
                 guard let self, let next, self.chat === next,
                       let index = self.live.firstIndex(where: { $0.id == row.id }) else { return }
-                self.live[index] = row
+                var current = row
+                if (row.conversation.isEmpty || row.conversation.hasPrefix("_pending_")), !next.conversation.isEmpty {
+                    current.conversation = next.conversation
+                }
+                self.live[index] = current
+            }
+            var bound = item
+            if !item.terminal {
+                if let pendingDraft { next.message = pendingDraft.message }
+                bindDraft(next, to: bound, temporary: pendingDraft?.key)
             }
             next.conversationChanged = { [weak self, weak next] id in
-                guard let self, let next, self.chat === next,
-                      let index = self.live.firstIndex(where: { $0.id == item.id }) else { return }
-                let initial = self.live[index].conversation
+                guard let self, let next, self.chat === next else { return }
+                let pending = bound.conversation.isEmpty || bound.conversation.hasPrefix("_pending_")
+                let temporary = pending ? self.draftKey(bound) : nil
+                bound.conversation = id
+                if !item.terminal { self.bindDraft(next, to: bound, temporary: temporary) }
                 self.avatars.promote(tool: item.tool, conversation: id, sid: item.sessionID, instance: item.instance,
-                                     observed: initial.isEmpty || initial.hasPrefix("_pending_"))
+                                     observed: pending)
+                guard let index = self.live.firstIndex(where: { $0.id == item.id }) else { return }
                 self.live[index].conversation = id
                 self.projects.bind(self.live[index])
             }
         }
-        if !item.sessionID.isEmpty, !item.terminal, let library = account.library {
-            let key = draftKey(item)
-            do { next.draft = try library.draft(key) }
-            catch { next.draft = drafts[item.id] ?? ""; next.storageError = error.localizedDescription }
-            next.saveText = { text in try library.saveDraft(text, id: key) }
-        } else { next.draft = drafts[item.id] ?? "" }
         chat = next
     }
 
@@ -253,8 +266,8 @@ final class RemoteWorkspace: Identifiable {
         if fork { fields["fork"] = ["conversation_id": resume] }
         else if terminal { fields["pty"] = ["cols": 80, "rows": 24] }
         else {
+            guard resume.isEmpty else { throw LinkError.invalid }
             fields["native"] = Fields()
-            fields["resume_conversation_id"] = resume
         }
         let reply = try await link.call("start_session", fields, "session_started")
         guard self.link === link else { throw LinkError.offline }
@@ -280,41 +293,41 @@ final class RemoteWorkspace: Identifiable {
     }
 
     func resume(_ item: RemoteEntry) async throws {
-        guard let link, item.relation != 1, !item.conversation.isEmpty else { throw LinkError.invalid }
-        let result = try await link.call("list_sessions", [:], "sessions")
-        guard self.link === link, chat?.entry == item else { return }
-        let matches = result.rows("sessions").filter { row in
-            row.string("tool") == item.tool && row.string("cwd") == item.cwd &&
-            row.object("conversation").string("id") == item.conversation
-        }
-        if let exact = matches.first(where: { $0.string("id") == item.liveID }) {
-            try activate(exact)
-        } else if matches.count == 1, let row = matches.first {
-            try activate(row)
-        } else if !matches.isEmpty {
-            throw LinkError.rejected(NSLocalizedString("有多个运行中的实例，请在「进行中」选择。", comment: ""))
-        } else if item.resumable {
-            try await start(tool: item.tool, cwd: item.cwd, resume: item.conversation)
-        } else { throw LinkError.rejected(NSLocalizedString("工作站上的会话已经结束。", comment: "")) }
+        guard let link, let original = chat, original.entry == item, !station.id.isEmpty else { throw LinkError.invalid }
+        guard let row = try await resumer.resume(item, link: link, current: {
+            self.link === link && self.chat === original
+        }), self.link === link, chat === original else { return }
+        projects.bind(row)
+        try activate(row)
     }
 
     func switchMode(_ source: RemoteChat) async throws {
-        guard let link, chat === source, !source.entry.isDesktop, source.canWrite, !source.running, source.requests.isEmpty else { throw LinkError.invalid }
+        guard let link, chat === source, !source.entry.isDesktop, source.canWrite else { throw LinkError.invalid }
+        if source.supportsSharedTerminal {
+            guard supportsPTY, sideTerminal == nil else { throw LinkError.invalid }
+            try await source.setSharedTerminal(source.sharedPTY == nil)
+            return
+        }
+        guard !source.running, !source.inputBlocked else { throw LinkError.invalid }
         let row: Fields
         if source.entry.terminal {
+            guard let tool = source.entry.returnTool,
+                  capabilities.contains(tool == "pi" ? "pi_terminal_return_v1" : "terminal_return_v1") else { throw LinkError.invalid }
             let native = ["source_terminal_id": source.entry.sessionID]
-            let reply = try await link.call("start_session", ["tool": "pi", "cwd": source.entry.cwd,
+            let reply = try await link.call("start_session", ["tool": tool, "cwd": source.entry.cwd,
+                                            "resume_conversation_id": tool == "pi" ? "" : source.conversation,
                                             "native": native], "session_started")
             row = reply.object("session")
+            guard source.entry.acceptsReturn(row) else { throw LinkError.invalid }
         } else {
             let reply = try await link.call("switch_to_terminal", ["session_id": source.entry.sessionID,
                                             "cols": 80, "rows": 24], "switch_to_terminal_resp")
             row = reply.object("session")
+            guard RemoteEntry(row).terminal, row.string("tool") == source.entry.tool else { throw LinkError.invalid }
         }
         guard self.link === link, chat === source else { return }
         try activate(row)
         live.removeAll { $0.id == source.entry.id && $0.id != chat?.entry.id }
-        if !source.draft.isEmpty { chat?.draft = source.draft }
     }
 
     func activate(_ session: Fields) throws {
@@ -331,8 +344,24 @@ final class RemoteWorkspace: Identifiable {
     }
 
     private func draftKey(_ item: RemoteEntry) -> String {
-        let key = [station.id, item.tool, item.cwd, item.sessionID, item.conversation]
+        let pending = item.conversation.isEmpty || item.conversation.hasPrefix("_pending_")
+        var key = [station.id, item.tool, item.cwd, item.copyID(conversation: pending ? "" : item.conversation)]
+        if pending { key.append(item.instance) }
         return Data(SHA256.hash(data: Data(key.joined(separator: "\u{0}").utf8))).base64EncodedString()
+    }
+
+    private func bindDraft(_ chat: RemoteChat, to item: RemoteEntry, temporary: String? = nil) {
+        chat.bindDraft(to: draftKey(item), temporary: temporary, read: { key in
+            if let draft = self.drafts[key] { return draft }
+            return try MessageDraft.decode(self.account.library?.draft(key) ?? "")
+        }, save: { [weak self] key, draft in
+            guard let self else { return }
+            self.drafts[key] = draft
+            if let library = self.account.library {
+                try library.saveDraft(draft.encoded(), id: key)
+                self.drafts[key] = nil
+            }
+        })
     }
 
     func displayTitle(_ item: RemoteEntry) -> String {
@@ -404,7 +433,7 @@ extension RemoteWorkspace {
 
     /// 群首轮可能在用户返回列表后才分配实例。此处只读快照，不重发讨论。
     func syncGroupLinks() async {
-        guard let link, capabilities.contains("agent_group_v1") else { return }
+        guard let link else { return }
         let members = AgentIdentities(stationId: station.id, groupMembers: true)
         for delay in [0, 2, 4, 8, 16, 30, 30] {
             do {
@@ -427,7 +456,7 @@ extension RemoteWorkspace {
                     if !room.run.isEmpty && linked.count < room.members.count { pending = true }
                 }
                 if changed && scope == 0 { await refresh() }
-                if !pending || !response.flag("auto_sessions_supported") { return }
+                if !pending { return }
             } catch { return }
         }
     }

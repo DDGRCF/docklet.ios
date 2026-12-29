@@ -55,26 +55,135 @@ final class MediaPayload {
     func clear() { files.removeAllObjects() }
 }
 
+/// 每份完整副本独占一个临时目录。版本仅用于工作站条件读取，不用于生成路径。
+final class WorkspaceCopy: Sendable {
+    let url: URL
+    let revision: String
+    let size: Int
+    let binary: Bool
+
+    init(name: String, revision: String, size: Int, binary: Bool) {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        url = folder.appendingPathComponent(name, isDirectory: false)
+        self.revision = revision
+        self.size = size
+        self.binary = binary
+    }
+
+    deinit { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+}
+
 /// 每条会话或每个群独享读取队列，无摘要的预览仅在当前会话或群内复用。
 @MainActor final class MediaCache {
     let downloads: VerifiedDownloads?
     let payloads = NSCache<NSString, MediaPayload>()
+    let workspace = NSCache<NSString, WorkspaceCopy>()
     var reading = Set<String>()
 
     init(downloads: VerifiedDownloads? = nil) {
         self.downloads = downloads
         payloads.totalCostLimit = 24 * 1024 * 1024
         payloads.countLimit = 36
+        workspace.totalCostLimit = 128 * 1024 * 1024
+        workspace.countLimit = 24
     }
+}
+
+/// 交接原文仅用于本次目标会话的只读预览，不写入草稿或离线副本。
+struct HandoverReceipt {
+    enum Context: Int { case notRequested = 1, empty, included }
+    let context: Context
+    let prompt: String
+
+    init(_ response: Fields) throws {
+        let prompt = response.string("handed_over_prompt")
+        guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let context = Context(rawValue: response.number("context_status")) else { throw LinkError.invalid }
+        self.prompt = prompt
+        self.context = context
+    }
+}
+
+struct AgentReference: Identifiable, Codable, Hashable {
+    let id: String
+    let tool: String
+    let title: String
+    let conversation: String
+    let instance: String
+
+    init(_ entry: RemoteEntry) {
+        id = entry.sessionID
+        tool = entry.tool
+        title = entry.label
+        conversation = entry.conversation
+        instance = entry.instance
+    }
+
+    func matches(_ entry: RemoteEntry) -> Bool {
+        !id.isEmpty && id == entry.sessionID && tool == entry.tool && !entry.terminal && !entry.isDesktop &&
+            instance == entry.instance && (conversation.isEmpty || conversation.hasPrefix("_pending_") || conversation == entry.conversation)
+    }
+}
+
+struct MessageDraft: Codable {
+    var text = ""
+    var quote: ChatMessage?
+    var references: [AgentReference] = []
+    var files: [String] = []
+    var hasContext: Bool { quote != nil || !references.isEmpty || !files.isEmpty }
+    var hasContent: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !files.isEmpty || quote != nil }
+    func encoded() throws -> String {
+        if text.isEmpty && !hasContext { return "" }
+        return String(decoding: try JSONEncoder().encode(self), as: UTF8.self)
+    }
+
+    static func decode(_ value: String) throws -> MessageDraft {
+        if value.isEmpty { return MessageDraft() }
+        return try JSONDecoder().decode(MessageDraft.self, from: Data(value.utf8))
+    }
+
+    var payload: String {
+        let parts = [text] + files.map { "@" + $0 + " " }
+        let body = parts.filter { !$0.isEmpty }.joined(separator: "\n")
+        return quote?.quoting(in: body) ?? body
+    }
+}
+
+/// 仅在对应请求存活时保存在内存。审批反馈与普通草稿从不共用。
+@MainActor @Observable final class RequestDraft {
+    var selections: [String: Set<String>] = [:]
+    var custom: [String: String] = [:]
+    var feedback = ""
+    var showingFeedback = false
 }
 
 @MainActor @Observable
 final class RemoteChat {
     let entry: RemoteEntry
     let pty: PTYStream?
+    private(set) var sharedPTY: PTYStream?
+    private(set) var groupManaged: Bool
     private(set) var link: any ChatChannel
     private(set) var timeline = Timeline()
     private(set) var requests: [Fields] = []
+    private(set) var answers: [String: RequestDraft] = [:]
+    var inspectedRequest: String?
+    @ObservationIgnored var notificationKeys: [String: String] = [:]
+
+    func activateNotification(_ key: String) -> String? {
+        guard let id = notificationKeys.first(where: { $0.value == key })?.key else { return nil }
+        return inspectRequest(id)
+    }
+
+    func inspectRequest(_ id: String) -> String? {
+        guard canWrite, let index = requests.firstIndex(where: { $0.string("request_id") == id }) else { return nil }
+        inspectedRequest = id
+        if index != 0 {
+            let request = requests.remove(at: index)
+            requests.insert(request, at: 0)
+        }
+        return id
+    }
     private(set) var screen = ""
     private(set) var dialog: Fields = [:]
     private(set) var connected = false
@@ -84,7 +193,6 @@ final class RemoteChat {
     private(set) var taskFailed = false
     private(set) var working: Bool
     private(set) var tasks: [SessionTask]
-    var deliverySupported = false
     @ObservationIgnored var toolSucceeded: ((String) -> Void)?
     @ObservationIgnored private var calls: [String: String] = [:]
     @ObservationIgnored private var completedCalls = Set<String>()
@@ -108,7 +216,7 @@ final class RemoteChat {
     }
 
     var canQueue: Bool {
-        canWrite && !busy && running && deliverySupported && entry.backend == 3 && !inputBlocked
+        canWrite && !busy && running && entry.backend == 3 && !inputBlocked
     }
     private(set) var busy = false
     private(set) var conversation: String {
@@ -122,34 +230,69 @@ final class RemoteChat {
     var config: Fields { options.config }
     @ObservationIgnored private var configRevision = 0
     @ObservationIgnored private var usageRefresh: Task<Void, Never>?
-    @ObservationIgnored var saveText: ((String) throws -> Void)?
+    @ObservationIgnored var saveDraft: ((MessageDraft) throws -> Void)?
     @ObservationIgnored private var pendingSave: Task<Void, Never>?
     var storageError: String?
-    var draft = "" {
-        didSet {
-            guard saveText != nil, oldValue != draft, !left else { return }
-            pendingSave?.cancel()
-            pendingSave = Task { [weak self] in
-                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
-                self?.flushDraft()
-            }
-            if draft.isEmpty { flushDraft() }
+    @ObservationIgnored private var sending: MessageDraft?
+    private(set) var unsent: [MessageDraft] = []
+
+    var savedDraft: MessageDraft {
+        if let sending, message.text.isEmpty && !message.hasContext { return sending }
+        return message
+    }
+
+    func swapUnsent(at index: Int) {
+        guard !busy, unsent.indices.contains(index) else { return }
+        let next = unsent.remove(at: index)
+        if !message.text.isEmpty || message.hasContext { unsent.append(message) }
+        message = next
+    }
+
+    private func settleSend(acknowledged: Bool) {
+        guard let pending = sending else { return }
+        sending = nil
+        if acknowledged { scheduleSave() }
+        else if message.text.isEmpty && !message.hasContext { message = pending }
+        else { unsent.append(pending) }
+    }
+
+    var message = MessageDraft() {
+        didSet { scheduleSave() }
+    }
+    var draft: String {
+        get { message.text }
+        set { message.text = newValue }
+    }
+    var quote: ChatMessage? {
+        get { message.quote }
+        set { message.quote = newValue }
+    }
+    func addFile(_ path: String) {
+        guard !path.isEmpty, !message.files.contains(path) else { return }
+        message.files.append(path)
+    }
+
+    private func scheduleSave() {
+        guard saveDraft != nil, !left else { return }
+        pendingSave?.cancel()
+        pendingSave = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            self?.flushDraft()
         }
+        if draft.isEmpty { flushDraft() }
     }
 
     func flushDraft() {
         guard pendingSave != nil else { return }
         pendingSave?.cancel()
         pendingSave = nil
-        do { try saveText?(draft); storageError = nil }
+        do { try saveDraft?(savedDraft); storageError = nil }
         catch { storageError = error.localizedDescription }
     }
 
-    var quote: ChatMessage?
     var error: String?
     var panel: ChatPanel?
     @ObservationIgnored let mediaCache: MediaCache
-    var preview: URL?
     var progress: FileTransfer?
     @ObservationIgnored var saveDownload: ((DownloadItem) throws -> Void)?
     var transfers: [FileTransfer] = []
@@ -166,12 +309,16 @@ final class RemoteChat {
         guard var item = progress else { return }
         item.reference = reference
         item.hash = hash
+        recordTransfer(item)
+    }
+
+    func recordTransfer(_ item: FileTransfer) {
         transfers.insert(item, at: 0)
         transfers = Array(transfers.prefix(30))
     }
 
     var aside: [[String: String]] = []
-    private var generation = 0
+    private(set) var generation = 0
     @ObservationIgnored private var subscription: UUID?
     private var left = false
 
@@ -179,6 +326,7 @@ final class RemoteChat {
         mediaCache = MediaCache(downloads: downloads)
         pty = nativePTY && entry.terminal && !entry.sessionID.isEmpty ? PTYStream(id: entry.sessionID) : nil
         self.entry = entry
+        groupManaged = entry.groupManaged
         self.link = link
         // 尚未分配的临时标识仅用于本机绑定，不能用来读取历史。
         conversation = entry.conversation.hasPrefix("_pending_") ? "" : entry.conversation
@@ -192,6 +340,46 @@ final class RemoteChat {
     var running: Bool { working || timeline.streaming.flag("active") }
     var fields: Fields { ["session_id": entry.sessionID, "tool": entry.tool, "cwd": entry.cwd] }
 
+    var supportsSharedTerminal: Bool {
+        entry.backend == 3 && entry.tool.lowercased() == "codex" && !entry.isDesktop
+    }
+
+    private func subscribe(_ channel: any ChatChannel, after cursor: Int) async throws {
+        let streams = entry.terminal ? [pty == nil ? 2 : 4] : (sharedPTY == nil ? [1, 3] : [1, 3, 4])
+        _ = try await channel.call("subscribe", ["session_id": entry.sessionID, "streams": streams,
+                                                "initial_tail_limit": 100, "after_seq": String(cursor)])
+    }
+
+    /// 不替换聊天实例。只改变当前订阅请求的流，保留正文游标、草稿与审批。
+    func setSharedTerminal(_ enabled: Bool) async throws {
+        guard canWrite, supportsSharedTerminal, enabled != (sharedPTY != nil) else { return }
+        let channel = link
+        let epoch = generation
+        if enabled {
+            guard !conversation.isEmpty else { throw LinkError.invalid }
+            let reply = try await channel.call("switch_to_terminal",
+                ["session_id": entry.sessionID, "cols": 100, "rows": 32], "switch_to_terminal_resp")
+            guard generation == epoch, channel === link, canWrite else { throw CancellationError() }
+            let item = RemoteEntry(reply.object("session"))
+            guard item.sessionID == entry.sessionID, item.tool == entry.tool,
+                  item.conversation == conversation, item.backend == 3 else { throw LinkError.invalid }
+            let stream = PTYStream(id: entry.sessionID)
+            stream.begin(channel)
+            sharedPTY = stream
+        } else {
+            sharedPTY?.stop()
+            sharedPTY = nil
+        }
+        do { try await subscribe(channel, after: timeline.latestSequence) }
+        catch {
+            guard generation == epoch, channel === link, canWrite else { return }
+            sharedPTY?.stop()
+            sharedPTY = nil
+            if enabled { try await subscribe(channel, after: timeline.latestSequence) }
+            throw error
+        }
+    }
+
     func load(_ channel: any ChatChannel) async {
         guard !left, !connected, subscription == nil else { return }
         generation += 1
@@ -201,7 +389,7 @@ final class RemoteChat {
         error = nil
         let cursor = entry.terminal || conversation.isEmpty ? 0 : timeline.latestSequence
         timeline.prepareReconnect()
-        // A fresh Hello must reconfirm steering support before any running input.
+        // 重连后先清空单个工具的插话能力，等待当前配置。
         options = SessionOptions(config: [:])
         channel.listen(entry.sessionID) { [weak self, weak channel] event in
             guard let self, self.subscription == current, self.link === channel else { return }
@@ -210,9 +398,15 @@ final class RemoteChat {
         do {
             if !entry.sessionID.isEmpty {
                 pty?.begin(channel)
-                let streams = entry.terminal ? [pty == nil ? 2 : 4] : [1, 3]
-                _ = try await channel.call("subscribe", ["session_id": entry.sessionID, "streams": streams,
-                                                       "initial_tail_limit": 100, "after_seq": String(cursor)])
+                sharedPTY?.begin(channel)
+                do { try await subscribe(channel, after: cursor) }
+                catch {
+                    guard current == subscription, !left, link === channel, sharedPTY != nil else { throw error }
+                    sharedPTY?.stop()
+                    sharedPTY = nil
+                    try await subscribe(channel, after: cursor)
+                    self.error = NSLocalizedString("终端重连失败，已恢复聊天。", comment: "")
+                }
             }
             guard current == subscription, !left, link === channel else { return }
             connected = true
@@ -233,6 +427,7 @@ final class RemoteChat {
 
     private func applyConfiguration(_ next: Fields) {
         configRevision += 1
+        groupManaged = next.flag("group_managed")
         options = SessionOptions(config: next)
         working = next.flag("is_running")
         if working { taskFailed = false }
@@ -319,9 +514,11 @@ final class RemoteChat {
         do {
             let page = try await link.call("get_messages", body, "messages")
             guard current == generation else { return }
-            if page.number("reset_reason") != 0 { timeline.reset(); quote = nil; queued.removeAll() }
-            for row in page.rows("messages") { confirmQueued(row) }
-            timeline.merge(page.rows("messages"), conversation: conversation, more: page.flag("has_more"))
+            let rows = page.rows("messages")
+            guard rows.allSatisfy({ $0.string("conversation_id") == conversation }) else { throw LinkError.invalid }
+            if page.number("reset_reason") != 0 { timeline.reset(); queued.removeAll() }
+            for row in rows { confirmQueued(row) }
+            timeline.merge(rows, conversation: conversation, more: page.flag("has_more"))
         } catch { if current == generation { self.error = error.localizedDescription } }
     }
 
@@ -330,14 +527,15 @@ final class RemoteChat {
         loading = false
         timeline.reset()
         requests = []
+        answers.removeAll()
+        inspectedRequest = nil
         if panel == .request { panel = nil }
-        quote = nil
         Task { await history() }
     }
 
     private func confirmQueued(_ row: Fields) {
         guard let first = queued.first, row.number("role") == 1, row.number("seq") > max(first.after, confirmedThrough),
-              row.string("conversation_id").isEmpty || row.string("conversation_id") == conversation else { return }
+              row.string("conversation_id") == conversation else { return }
         let text = row.rows("parts").compactMap { ($0["text"] as? Fields)?.string("text") }.joined(separator: "\n")
         guard text.trimmingCharacters(in: .whitespacesAndNewlines) == first.text.trimmingCharacters(in: .whitespacesAndNewlines)
         else { return }
@@ -364,31 +562,51 @@ final class RemoteChat {
         let previous = timeline.lastEvent
         let seq = event.number("event_seq")
         guard timeline.accept(event: seq) else { return }
-        if let pty, let chunk = event["pty_output"] as? Fields {
-            pty.receive(chunk)
+        if let chunk = event["pty_output"] as? Fields {
+            if let sharedPTY {
+                if chunk.flag("reset") && chunk.string("data").isEmpty {
+                    sharedPTY.stop()
+                    self.sharedPTY = nil
+                } else { sharedPTY.receive(chunk) }
+            } else { pty?.receive(chunk) }
             return
         }
         defer { stateChanged?(self) }
         if event.flag("reset") || (previous > 0 && seq > previous + 1) { recover() }
         if let message = event["message"] as? Fields {
             let id = message.string("conversation_id")
-            guard !id.hasPrefix("_pending_") else { return }
+            guard !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !id.hasPrefix("_pending_"),
+                  message.number("seq") > 0, (1...4).contains(message.number("role")) else { return }
             if conversation.isEmpty { conversation = id }
-            guard id.isEmpty || id == conversation else { return }
+            guard id == conversation else { return }
             confirmQueued(message)
             observeLiveTools(message)
             timeline.merge([message], conversation: conversation)
         } else if let draft = event["draft"] as? Fields {
-            timeline.updateDraft(draft)
+            guard timeline.updateDraft(draft) else { return }
             working = timeline.streaming.flag("active")
             if working { taskFailed = false }
         } else if let request = event["runtime_request"] as? Fields {
             let id = request.string("request_id")
+            guard !id.isEmpty, request.flag("resolved") || (1...2).contains(request.number("kind")) else { return }
+            let prior = requests.first { $0.string("request_id") == id }
             requests.removeAll { $0.string("request_id") == id }
-            if !request.flag("resolved") && !id.isEmpty { requests.append(request) }
-            if panel == .request && (requests.isEmpty || requests.first?.number("kind") == 1) { panel = nil }
+            if !request.flag("resolved") {
+                if prior == nil || !NSDictionary(dictionary: request).isEqual(to: prior ?? [:]) {
+                    answers[id] = RequestDraft()
+                }
+                if inspectedRequest == id {
+                    requests.insert(request, at: 0)
+                } else if request.number("kind") == 1, let index = requests.firstIndex(where: {
+                    $0.string("request_id") != inspectedRequest && $0.number("kind") != 1
+                }) {
+                    requests.insert(request, at: index)
+                } else { requests.append(request) }
+            } else { answers[id] = nil }
+            if panel == .request && requests.isEmpty { panel = nil }
         } else if let updated = event["updated"] as? Fields {
             guard updated.string("id") == entry.sessionID, updated.string("tool") == entry.tool else { return }
+            groupManaged = updated.flag("group_managed")
             tasks = SessionTask.snapshot(updated.rows("tasks"))
             working = updated.number("activity") == 2
             taskFailed = updated.number("activity") == 5
@@ -398,6 +616,16 @@ final class RemoteChat {
                 calls.removeAll()
                 completedCalls.removeAll()
                 confirmedThrough = 0
+                if !conversation.isEmpty {
+                    mediaCache.payloads.removeAllObjects()
+                    sharedPTY?.stop()
+                    sharedPTY = nil
+                    settleSend(acknowledged: false)
+                    unsent.removeAll()
+                    flushDraft()
+                    saveDraft = nil
+                    message = MessageDraft()
+                }
                 conversation = next
                 recover()
             }
@@ -417,24 +645,30 @@ final class RemoteChat {
     }
 
     func disconnect() {
+        settleSend(acknowledged: false)
         usageRefresh?.cancel()
         progress?.cancelled = true
         flushDraft()
         link.listen(entry.sessionID, handler: nil)
         pty?.stop()
+        sharedPTY?.stop()
         connected = false
         stateChanged?(self)
         subscription = nil
         generation += 1
         loading = false
         requests = []
+        answers.removeAll()
+        inspectedRequest = nil
         queued.removeAll()
         calls.removeAll()
         receipt = nil
+        handover = nil
         panel = nil
     }
 
     func leave() {
+        settleSend(acknowledged: false)
         flushDraft()
         left = true
         if subscription != nil && !entry.sessionID.isEmpty {
@@ -448,17 +682,23 @@ final class RemoteChat {
         }
         disconnect()
         mediaCache.payloads.removeAllObjects()
-        clearPreview()
+        mediaCache.workspace.removeAllObjects()
     }
 
     func finish() {
+        settleSend(acknowledged: false)
+        sharedPTY?.stop()
+        sharedPTY = nil
         pty?.stop()
         usageRefresh?.cancel()
         closed = true
         requests = []
+        answers.removeAll()
+        inspectedRequest = nil
         queued.removeAll()
         calls.removeAll()
         receipt = nil
+        handover = nil
         panel = nil
         working = false
         stateChanged?(self)
@@ -478,18 +718,30 @@ final class RemoteChat {
         }
     }
 
-    func send(queue: Bool = false) {
-        guard canWrite, !inputBlocked, (!queue || canQueue), !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        let snapshot = draft
-        let original = quote
-        let text = original?.quoting(in: snapshot) ?? snapshot
+    func send(queue: Bool = false, accepted: (@MainActor () -> Void)? = nil) {
+        guard !busy, canWrite, !inputBlocked, (!queue || canQueue), message.hasContent else { return }
+        let snapshot = message
+        let text = snapshot.payload
         let delivery = queue ? "queue" : (canQueue && config.flag("supports_steer") ? "steer" : "")
         let serial = running && delivery != "steer" && (queue ||
-            ["agy", "antigravity", "opencode", "devin", "grok"].contains(entry.tool.lowercased()))
+            ["antigravity", "opencode", "devin", "grok"].contains(entry.tool))
         let current = generation
         perform {
             guard self.generation == current, self.canWrite, !self.inputBlocked else { return }
+            self.sending = snapshot
+            self.message = MessageDraft()
+            defer { self.settleSend(acknowledged: false) }
             var body: Fields = ["session_id": self.entry.sessionID, "text": text, "submit": true]
+            if !snapshot.references.isEmpty {
+                let ids = snapshot.references.map(\.id)
+                guard ids.count <= 3, Set(ids).count == ids.count, !ids.contains(self.entry.sessionID) else { throw LinkError.invalid }
+                let active = try await self.link.call("list_sessions", [:], "sessions").rows("sessions").map { RemoteEntry($0) }
+                guard self.generation == current, self.canWrite, !self.inputBlocked else { throw CancellationError() }
+                guard snapshot.references.allSatisfy({ ref in active.contains(where: ref.matches) }) else {
+                    throw LinkError.rejected(NSLocalizedString("引用的会话已变化，请移除或重新选择。", comment: ""))
+                }
+                body["reference_session_ids"] = ids
+            }
             if !delivery.isEmpty { body["delivery"] = delivery }
             let pending = Pending(text: text, after: self.timeline.latestSequence)
             if serial {
@@ -502,8 +754,8 @@ final class RemoteChat {
                 throw error
             }
             guard self.generation == current else { return }
-            if self.draft == snapshot { self.draft = "" }
-            if self.quote?.id == original?.id { self.quote = nil }
+            self.settleSend(acknowledged: true)
+            accepted?()
         }
     }
 
@@ -512,6 +764,7 @@ final class RemoteChat {
         let label: String
     }
     var receipt: Receipt?
+    var handover: HandoverReceipt?
 
     func reply(to id: String, response: Fields, confirmation: String? = nil) {
         perform {
@@ -521,14 +774,20 @@ final class RemoteChat {
             body.merge(response) { _, new in new }
             let channel = self.link
             let revision = self.generation
-            _ = try await channel.call("respond_runtime_request", body)
+            do {
+                _ = try await channel.call("respond_runtime_request", body)
+            } catch {
+                guard self.generation == revision, self.requests.contains(where: { $0.string("request_id") == id }) else { return }
+                throw error
+            }
             guard self.generation == revision, self.link === channel, self.canWrite else { return }
             if let confirmation {
                 self.receipt = Receipt(label: confirmation)
             }
             self.requests.removeAll { $0.string("request_id") == id }
+            self.answers[id] = nil
             self.stateChanged?(self)
-            self.panel = nil
+            if self.panel == .request { self.panel = nil }
         }
     }
 
@@ -538,10 +797,6 @@ final class RemoteChat {
         }
     }
 
-    func clearPreview() {
-        if let preview { try? FileManager.default.removeItem(at: preview.deletingLastPathComponent()) }
-        preview = nil
-    }
 }
 
 /// Unsubscribing detaches the PTY on the workstation. Keep each open tab subscribed

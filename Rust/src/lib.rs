@@ -35,10 +35,25 @@ fn schema() -> MessageDescriptor {
                 include_bytes!(concat!(env!("OUT_DIR"), "/schema.bin")).as_slice(),
             )
             .expect("compiled schema")
-            .get_message_by_name("sidekick.v1.Frame")
+            .get_message_by_name("docklet.v1.Frame")
             .expect("Frame")
         })
         .clone()
+}
+
+// protobuf 会保留未知枚举值。仅接受当前版本且具有已定义载荷的帧。
+fn validate_frame(frame: &DynamicMessage) -> Result<(), WireFailure> {
+    if matches!(
+        frame.get_field_by_name("version").as_deref(),
+        Some(prost_reflect::Value::EnumNumber(3))
+    ) && frame
+        .fields()
+        .any(|(field, _)| field.containing_oneof().is_some())
+    {
+        Ok(())
+    } else {
+        Err(WireFailure::Frame)
+    }
 }
 
 fn encode(json: &str) -> Result<Vec<u8>, WireFailure> {
@@ -46,6 +61,7 @@ fn encode(json: &str) -> Result<Vec<u8>, WireFailure> {
     let frame =
         DynamicMessage::deserialize(schema(), &mut deserializer).map_err(|_| WireFailure::Frame)?;
     deserializer.end().map_err(|_| WireFailure::Frame)?;
+    validate_frame(&frame)?;
     Ok(frame.encode_to_vec())
 }
 
@@ -64,6 +80,7 @@ fn decode(bytes: &[u8]) -> Result<String, WireFailure> {
         bytes
     };
     let frame = DynamicMessage::decode(schema(), raw).map_err(|_| WireFailure::Frame)?;
+    validate_frame(&frame)?;
     let mut result = Vec::new();
     frame
         .serialize_with_options(
@@ -175,6 +192,17 @@ mod tests {
     }
 
     #[test]
+    fn reject_noncurrent_and_empty_frames() {
+        for version in [0, 1, 2, 4] {
+            let request = json!({"version":version,"id":"1","hello":{}});
+            assert!(encode(&request.to_string()).is_err());
+            assert!(decode(&[8, version, 82, 0]).is_err());
+        }
+        assert!(encode(r#"{"version":3,"id":"1"}"#).is_err());
+        assert!(decode(&[8, 3, 16, 1]).is_err());
+    }
+
+    #[test]
     fn exchange() -> Result<(), WireFailure> {
         for psk in [None, Some(vec![5; 32])] {
             let (client, server) = pair(psk, false)?;
@@ -209,8 +237,13 @@ mod tests {
             ]}}),
             json!({"version":3,"id":"2","desktop_sessions":{"action":"claim","token":"ticket"}}),
             json!({"version":3,"reply_to":"2","desktop_sessions_resp":{"session":{"id":"desktop:test","backend":1}}}),
-            json!({"version":3,"event":{"session_id":"s","updated":{"id":"s","tasks":[{"id":"t","state":"starting"}]}}}),
-            json!({"version":3,"id":"3","input":{"session_id":"s","text":"test","delivery":"queue","submit":true}}),
+            json!({"version":3,"event":{"session_id":"s","event_seq":"1","updated":{"id":"s","group_managed":true,"tasks":[{"id":"t","state":"starting"}]}}}),
+            json!({"version":3,"id":"3","input":{"session_id":"s","text":"test","delivery":"queue","submit":true,"reference_session_ids":["s2"]}}),
+            json!({"version":3,"reply_to":"4","session_config":{"session_id":"s","group_managed":true}}),
+            json!({"version":3,"id":"6","web_preview":{"action":"open","stream_id":"0123456789abcdef0123456789abcdef","port":3400}}),
+            json!({"version":3,"reply_to":"6","web_preview_resp":{"data":"AQI="}}),
+            json!({"version":3,"id":"5","read_file":{"session_id":"s","rel_path":"example.md","if_revision":"v42"}}),
+            json!({"version":3,"reply_to":"5","read_file_resp":{"rel_path":"example.md","revision":"v42","not_modified":true}}),
         ] {
             let wire = encode(&frame.to_string())?;
             assert_eq!(
@@ -227,15 +260,15 @@ mod tests {
             json!({"version":3,"id":"2","upload_media":{"upload_id":"example","group_id":"group-0000001","filename":"test.png","kind":1,"data":"AQI=","total_size":"2","eof":true}}),
             json!({"version":3,"reply_to":"2","upload_media_resp":{"upload_id":"example","media_id":"agf-demo","committed":true,"next_offset":"2"}}),
             json!({"version":3,"id":"7","agent_group":{"action":"edit","group_id":"g","profiles":[{"tool":"pi","name":"Echo","role":"review","model":"m","session_id":"s","conversation_id":"c"}]}}),
-            json!({"version":3,"id":"8","agent_group":{"action":"send","work_sessions":true,"allow_listeners":true,"display_names":[{"tool":"pi","name":"Echo"}],"continue_run_id":"run-1"}}),
+            json!({"version":3,"id":"9","agent_group":{"action":"roles","group_id":"g","revision":"3","role_changes":[{"tool":"pi","previous_role":"review","role":"design"}]}}),
+            json!({"version":3,"id":"8","agent_group":{"action":"send","reference_session_ids":["s2"],"allow_listeners":true,"display_names":[{"tool":"pi","name":"Echo"}],"continue_run_id":"run-1"}}),
             json!({"version":3,"reply_to":"8","agent_group_resp":{
-                "profiles_supported":true,"auto_sessions_supported":true,"listeners_supported":true,"interjections_supported":true,
                 "sessions":[{"tool":"pi","session_id":"s","conversation_id":"c","title":"Demo","model":"m","models":["m"],"state":"idle","cwd":"/example"}],
                 "group":{"id":"g","profiles":[{"tool":"pi","automatic":true}],"updated_unix_ms":"126000","speakers":["pi"],
                          "posts":[{"seq":"3","continues_topic":"1","display_names":[{"tool":"pi","name":"Echo"}]}]}
             }}),
             json!({"version":3,"id":"4","agent_group":{"action":"send","attachment_ids":["agf-demo"],"group_id":"group-0000001","text":"hello","mentions":["pi"],"request_id":"request-000001","revision":"1"}}),
-            json!({"version":3,"reply_to":"4","agent_group_resp":{"attachments_supported":true,"group":{"id":"group-0000001","members":["pi","codex"],"revision":"2","posts":[{"seq":"1","author":"human","kind":"question","text":"hello","topic_seq":"1","attachments":[{"media_id":"agf-demo","filename":"test.png","size_bytes":"2","kind":1}]}]}}}),
+            json!({"version":3,"reply_to":"4","agent_group_resp":{"group":{"id":"group-0000001","members":["pi","codex"],"revision":"2","posts":[{"seq":"1","author":"human","kind":"question","text":"hello","topic_seq":"1","attachments":[{"media_id":"agf-demo","filename":"test.png","size_bytes":"2","kind":1}]}]}}}),
         ] {
             let wire = encode(&frame.to_string())?;
             assert_eq!(
@@ -247,14 +280,23 @@ mod tests {
     }
 
     #[test]
-    fn rig_request_and_snapshot_round_trip() -> Result<(), WireFailure> {
+    fn handover_context_round_trip() -> Result<(), WireFailure> {
         for frame in [
-            json!({"version":3,"id":"5","rig":{"cwd":"/test","action":"send","mode":"auto","skill":"example","tool_policy":"read"}}),
-            json!({"version":3,"reply_to":"5","rig_resp":{"phase":"idle","skills":[{"name":"example","description":"test skill"}]}}),
-            json!({"version":3,"id":"4","rig":{"cwd":"/test","action":"approve","turn_id":"turn-456","tool_policy":"review","approval_id":"proposal"}}),
-            json!({"version":3,"reply_to":"4","rig_resp":{"phase":"approval","tool_policy":"review","active_tool":"edit","approval_id":"proposal","approval_preview":"synthetic"}}),
-            json!({"version":3,"id":"3","rig":{"cwd":"/test","action":"promote","turn_id":"turn-123","session_id":"sid","conversation_id":"conv"}}),
-            json!({"version":3,"reply_to":"3","rig_resp":{"phase":"idle","suggestions":["synthetic"],"calls":[{"turn_id":"turn-123","session_id":"sid","conversation_id":"conv","status":"independent"}]}}),
+            json!({"version":3,"id":"1","handover_session":{
+                "source_session_id":"s","target_tool":"pi","cwd":"/workspace","handover_note":"review"
+            }}),
+            json!({"version":3,"reply_to":"1","handover_session_resp":{
+                "target_session":{"id":"t","tool":"pi"},"handed_over_prompt":"review","context_status":1
+            }}),
+            json!({"version":3,"id":"2","handover_session":{
+                "source_session_id":"s","target_tool":"pi","target_session_id":"t","include_context":true
+            }}),
+            json!({"version":3,"reply_to":"2","handover_session_resp":{
+                "target_session":{"id":"t","tool":"pi"},"handed_over_prompt":"review","context_status":2
+            }}),
+            json!({"version":3,"reply_to":"3","handover_session_resp":{
+                "target_session":{"id":"t","tool":"pi"},"handed_over_prompt":"review","context_status":3
+            }}),
         ] {
             let wire = encode(&frame.to_string())?;
             assert_eq!(

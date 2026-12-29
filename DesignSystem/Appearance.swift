@@ -22,7 +22,7 @@ enum AppAppearance: String, CaseIterable, Identifiable {
 }
 
 struct AppearancePicker: View {
-    @AppStorage("appearance") private var selection = AppAppearance.system
+    @AppStorage("docklet.appearance") private var selection = AppAppearance.system
 
     var body: some View {
         Picker("外观", selection: $selection) {

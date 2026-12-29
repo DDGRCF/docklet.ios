@@ -2,18 +2,19 @@ import Foundation
 import CryptoKit
 
 struct LoginAttempt {
+    static let callbackScheme = "docklet"
     let nonce = UUID().uuidString
 
     func start(at origin: URL) throws -> URL {
         var parts = URLComponents(url: origin.appending(path: "auth/github/start"), resolvingAgainstBaseURL: false)
-        parts?.queryItems = [URLQueryItem(name: "redirect_uri", value: "sidekick://auth/callback?nonce=" + nonce)]
+        parts?.queryItems = [URLQueryItem(name: "redirect_uri", value: Self.callbackScheme + "://auth/callback?nonce=" + nonce)]
         guard let url = parts?.url else { throw RelayFailure.origin }
         return url
     }
 
     func code(from url: URL) throws -> String {
         guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              parts.scheme == "sidekick", parts.host == "auth", parts.path == "/callback",
+              parts.scheme == Self.callbackScheme, parts.host == "auth", parts.path == "/callback",
               parts.port == nil, parts.user == nil, parts.password == nil, parts.fragment == nil,
               let items = parts.queryItems, items.count == 2,
               items.first(where: { $0.name == "nonce" })?.value == nonce,
@@ -43,6 +44,9 @@ struct RelayClient: Sendable {
               parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
               parts.path.isEmpty || parts.path == "/", (1...65535).contains(parts.port ?? 443)
         else { throw RelayFailure.origin }
+        parts.scheme = "https"
+        parts.host = host.lowercased()
+        if parts.port == 443 { parts.port = nil }
         parts.path = ""
         guard let origin = parts.url else { throw RelayFailure.origin }
         self.origin = origin
@@ -123,8 +127,18 @@ struct RelayClient: Sendable {
         let fields = ["kind": "phone", "name": name, "pubkey": key.publicKey.rawRepresentation.base64EncodedString()]
         let (data, _) = try await request("devices/pair", fields, bearer: login.access_token)
         let bound = try tokens(data)
-        guard bound.device_id?.isEmpty == false else { throw RelayFailure.invalidData }
-        return DeviceSession(origin: origin, privateKey: key.rawRepresentation, tokens: bound)
+        // 登记响应中的 user_id 位于 device 内，首次保存和轮换后须使用同一账号的数据目录。
+        struct Registration: Decodable {
+            struct Device: Decodable { let id, user_id, kind, pubkey: String }
+            let device: Device
+        }
+        let registered = try decode(Registration.self, data).device
+        guard registered.id == bound.device_id, UUID(uuidString: registered.id) != nil,
+              !registered.user_id.isEmpty, registered.user_id == login.user_id,
+              registered.kind == "phone", registered.pubkey == fields["pubkey"] else { throw RelayFailure.invalidData }
+        let credentials = RelayTokens(access_token: bound.access_token, refresh_token: bound.refresh_token,
+                                      expires_at_ms: bound.expires_at_ms, device_id: registered.id, user_id: registered.user_id)
+        return DeviceSession(origin: origin, privateKey: key.rawRepresentation, tokens: credentials)
     }
 
     func refresh(_ session: DeviceSession) async throws -> DeviceSession {
@@ -132,16 +146,30 @@ struct RelayClient: Sendable {
         let (data, _) = try await request("auth/token/refresh", ["refresh_token": session.tokens.refresh_token])
         var updated = session
         updated.tokens = try tokens(data)
-        guard updated.tokens.device_id == session.tokens.device_id else { throw RelayFailure.invalidData }
+        guard updated.tokens.device_id == session.tokens.device_id, updated.tokens.user_id == session.tokens.user_id else { throw RelayFailure.invalidData }
         return updated
     }
 
-    func stations(_ session: DeviceSession) async throws -> [Station] {
+    private struct ListedDevice: Decodable {
+        let station: Station
+        let pubkey: String
+
+        private enum CodingKeys: CodingKey { case pubkey }
+        init(from decoder: Decoder) throws {
+            station = try Station(from: decoder)
+            pubkey = try decoder.container(keyedBy: CodingKeys.self).decode(String.self, forKey: .pubkey)
+        }
+    }
+
+    private func bridges(_ session: DeviceSession) async throws -> [ListedDevice] {
         guard session.origin == origin else { throw RelayFailure.origin }
-        struct Devices: Decodable { let devices: [Station] }
+        struct Devices: Decodable { let devices: [ListedDevice] }
         let (data, _) = try await request("devices", bearer: session.tokens.access_token)
-        return try decode(Devices.self, data).devices
-            .filter { $0.kind == "bridge" && $0.revoked_at == nil }
+        return try decode(Devices.self, data).devices.filter { $0.station.kind == "bridge" && $0.station.revoked_at == nil }
+    }
+
+    func stations(_ session: DeviceSession) async throws -> [Station] {
+        try await bridges(session).map(\.station)
             .sorted { $0.online != $1.online ? $0.online : $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
@@ -151,59 +179,115 @@ struct RelayClient: Sendable {
 }
 
 struct Enrollment: Sendable {
-    let code: String
+    enum Action: String, Decodable, Sendable { case login, pair }
+
+    let origin: URL
+    let action: Action
+    let name: String
     let id: String
-    let key: Data?
+    let key: Data
     let secret: Data
 
-    init(payload: String, password: String, origin: URL) throws {
-        let value = payload.trimmingCharacters(in: .whitespacesAndNewlines)
-        let psk: String
-        if value.hasPrefix("{") {
-            struct QR: Decodable {
-                let v: Int
-                let relay, eid, pk, psk: String
-            }
-            guard let qr = try? JSONDecoder().decode(QR.self, from: Data(value.utf8)),
-                  qr.v == 1, !qr.eid.isEmpty, let pin = Data(base64Encoded: qr.pk), pin.count == 32,
-                  var relay = URLComponents(string: qr.relay) else { throw RelayFailure.invalidData }
-            if relay.scheme == "wss" { relay.scheme = "https" }
-            if relay.path == "/ws/device" { relay.path = "" }
-            guard let url = relay.string, try RelayClient(url).origin == origin else { throw RelayFailure.origin }
-            key = pin
-            id = qr.eid
-            code = ""
-            psk = qr.psk
-        } else {
-            guard value.utf8.count == 6, value.utf8.allSatisfy({ (48...57).contains($0) })
-            else { throw RelayFailure.invalidCode }
-            key = nil
-            id = ""
-            code = value
-            psk = password.trimmingCharacters(in: .whitespacesAndNewlines)
+    var checkCode: String { String(id.prefix(8)) }
+    var fingerprint: String { SHA256.hash(data: key).prefix(6).map { String(format: "%02x", $0) }.joined() }
+
+    init(payload: String, origin: URL) throws {
+        struct QR: Decodable {
+            let v: Int
+            let action: Action
+            let name, relay, eid: String
+            let pk, psk: Data
         }
-        guard let bytes = Data(base64Encoded: psk), bytes.count == 32 else { throw RelayFailure.invalidData }
-        secret = bytes
+        guard payload.utf8.count <= 2048,
+              let qr = try? JSONDecoder().decode(QR.self, from: Data(payload.utf8)),
+              qr.v == 2, qr.pk.count == 32, qr.psk.count == 32,
+              !qr.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, qr.name.utf16.count <= 128,
+              qr.name.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) &&
+                  $0.properties.generalCategory != .format }) else { throw RelayFailure.invalidData }
+        switch qr.action {
+        case .login:
+            guard qr.eid.wholeMatch(of: #/[A-HJ-NP-Z2-9]{8}/#) != nil else { throw RelayFailure.invalidData }
+        case .pair:
+            guard UUID(uuidString: qr.eid)?.uuidString.lowercased() == qr.eid else { throw RelayFailure.invalidData }
+        }
+        guard try RelayClient(qr.relay).origin == origin else { throw RelayFailure.origin }
+        self.origin = origin
+        action = qr.action
+        name = qr.name
+        id = qr.eid
+        key = qr.pk
+        secret = qr.psk
+    }
+}
+
+enum PairingFailure: LocalizedError {
+    case timeout, obsolete
+
+    var errorDescription: String? {
+        switch self {
+        case .timeout: NSLocalizedString("工作站未在一分钟内上线，请检查电脑连接并重新扫码。", comment: "")
+        case .obsolete: NSLocalizedString("二维码已失效，请在电脑上重新运行 docklet setup。", comment: "")
+        }
     }
 }
 
 extension RelayClient {
-    func approve(_ enrollment: Enrollment, device: DeviceSession) async throws -> (Station, Data) {
-        struct Approval: Decodable {
-            let ok: Bool
-            let bridge_device_id, bridge_name, bridge_pubkey: String
+    func approve(_ enrollment: Enrollment, device: DeviceSession) async throws -> Station {
+        guard origin == device.origin, origin == enrollment.origin, let phone = device.tokens.device_id,
+              !phone.isEmpty else { throw RelayFailure.origin }
+        let station: Station
+        do {
+            try Task.checkCancellation()
+            switch enrollment.action {
+            case .login:
+                struct Approval: Decodable { let ok: Bool }
+                let (data, _) = try await request("auth/device/approve", ["user_code": enrollment.id],
+                                                  bearer: device.tokens.access_token)
+                guard try decode(Approval.self, data).ok else { throw RelayFailure.invalidData }
+                station = try await waitForBridge(device, key: enrollment.key)
+            case .pair:
+                struct Approval: Decodable {
+                    let ok: Bool
+                    let enroll_id, bridge_device_id, bridge_name: String
+                    let bridge_pubkey: Data
+                }
+                let (data, _) = try await request("devices/enroll/approve",
+                    ["enroll_id": enrollment.id, "device_id": phone], bearer: device.tokens.access_token)
+                let reply = try decode(Approval.self, data)
+                guard reply.ok, reply.enroll_id == enrollment.id, reply.bridge_pubkey == enrollment.key
+                else { throw RelayFailure.invalidData }
+                station = Station(id: reply.bridge_device_id, kind: "bridge", name: reply.bridge_name,
+                                  online: true, revoked_at: nil)
+            }
+        } catch RelayFailure.unavailable(let status) where [404, 409, 410].contains(status) {
+            throw PairingFailure.obsolete
         }
-        guard origin == device.origin, let phone = device.tokens.device_id else { throw RelayFailure.origin }
-        let (data, _) = try await request("devices/enroll/approve",
-            ["enroll_id": enrollment.id, "user_code": enrollment.code, "device_id": phone],
-            bearer: device.tokens.access_token)
-        let reply = try decode(Approval.self, data)
-        guard reply.ok, UUID(uuidString: reply.bridge_device_id) != nil,
-              let key = Data(base64Encoded: reply.bridge_pubkey), key.count == 32,
-              enrollment.key == nil || enrollment.key == key,
-              device.pins?[reply.bridge_device_id].map({ $0 == key }) ?? true
+        try Task.checkCancellation()
+        guard UUID(uuidString: station.id) != nil, device.pins[station.id].map({ $0 == enrollment.key }) ?? true
         else { throw RelayFailure.invalidData }
-        return (Station(id: reply.bridge_device_id, kind: "bridge", name: reply.bridge_name,
-                        online: true, revoked_at: nil), key)
+        return station
+    }
+
+    private func waitForBridge(_ device: DeviceSession, key: Data) async throws -> Station {
+        try await withThrowingTaskGroup(of: Station.self) { group in
+            group.addTask {
+                try await Task.sleep(for: .seconds(60))
+                throw PairingFailure.timeout
+            }
+            group.addTask {
+                while true {
+                    try Task.checkCancellation()
+                    let matches = try await bridges(device).filter {
+                        $0.station.online && Data(base64Encoded: $0.pubkey) == key
+                    }
+                    guard matches.count <= 1 else { throw RelayFailure.invalidData }
+                    if let match = matches.first { return match.station }
+                    try await Task.sleep(for: .milliseconds(1500))
+                }
+            }
+            defer { group.cancelAll() }
+            guard let station = try await group.next() else { throw CancellationError() }
+            return station
+        }
     }
 }

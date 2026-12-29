@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""校验独立检出的图集。主仓库还会比对 Android 槽位与角色配色。"""
+"""校验独立检出的图集。主仓库还会比对共享角色清单、Android 槽位、配色与运动方式。"""
 from pathlib import Path
+import hashlib
+import json
 import re
 import struct
 import zlib
@@ -8,28 +10,54 @@ import zlib
 root = Path(__file__).resolve().parent.parent
 playroom = root / "Resources/Playroom"
 catalog = (root / "Packages/BotMotion/Sources/BotMotion/CabinPlay.swift").read_text()
-models = re.findall(r'\("([a-z_0-9]+)", 0xFF([0-9A-F]{6})\)', catalog)
-if len(models) != 36 or len(set(name for name, _ in models)) != 36:
-    raise SystemExit("CabinCatalog 需要 36 个不同角色")
+models = re.findall(r'\("([a-z_0-9]+)", 0xFF([0-9A-F]{6}), (true|false)\)', catalog)
+names = {name for name, _, _ in models}
+if len(models) != 54 or len(names) != 54:
+    raise SystemExit("CabinCatalog 需要 54 个不同角色")
 
-android = root.parent / "android/core/motion/src/main/kotlin/dev/ddgrcf/sidekick/motion/PixelStack.kt"
-if android.is_file():
-    source = re.findall(r'spec\("([a-z_0-9]+)", "[^"]+", "([0-9A-F]{6})"', android.read_text())
+clips = re.search(r'enum CabinClip: [^{]+\{\s*case ([^\n]+)', catalog)
+atlas = (root / "scripts/RoomAtlas.kt").read_text()
+rows = re.search(r'enum class Clip \{\s*([^;]+);', atlas)
+if not clips or not rows:
+    raise SystemExit("未找到动作行序")
+consumer = clips.group(1).split(", ")
+exporter = [row.lower().replace("_", "") for row in rows.group(1).split(", ")]
+if len(consumer) != 11 or [name.lower().replace("catchball", "catch") for name in consumer] != exporter:
+    raise SystemExit("Swift 动作行序与导出器不一致")
+
+shared = root.parent / "assets/avatars/catalog"
+if shared.is_dir():
+    records = [json.loads(path.read_text()) for path in sorted(shared.glob("*.json"))]
+    if [record["slot"] for record in records] != list(range(54)):
+        raise SystemExit("共享头像编号需要为 0…53")
+    source = [(record["id"], record["palette"]["bg"][1:], str(record["mode"] == "GROUND").lower())
+              for record in records]
     if source != models:
+        raise SystemExit("iOS 角色编号、底色或运动方式与共享清单不一致")
+
+android = root.parent / "android/core/motion/src/main/kotlin/dev/ddgrcf/docklet/motion/AvatarCatalog.kt"
+if android.is_file():
+    source = re.findall(r'avatar\("([a-z_0-9]+)", "[^"]+", (?:true|false), 0xFF([0-9A-F]{6})', android.read_text())
+    if source != [(name, color) for name, color, _ in models]:
         raise SystemExit("iOS 角色编号或底色与 Android 不一致")
 
 for language in ["en", "zh-Hans"]:
     strings = (root / f"Resources/Localization/{language}.lproj/Localizable.strings").read_text()
-    for name, _ in models:
+    for name in names | {"dolls", "animals", "blocks", "cubeDolls", "sprites", "pets"}:
         if f'"avatar.{name}"' not in strings:
             raise SystemExit(f"{language} 缺少角色名称 {name}")
 
-for prefix, size in [("play", (96 * 16, 96 * 10)), ("growth", (384 * 5, 384))]:
+for prefix, size in [("play", (96 * 16, 96 * 11)), ("growth", (384 * 5, 384))]:
     expected = {playroom / f"{prefix}-{index}.png" for index in range(len(models))}
     if mismatch := expected ^ set(playroom.glob(prefix + "-*.png")):
         raise SystemExit(f"角色图集缺失或过期 {mismatch}")
+    seen = set()
     for file in sorted(expected):
         data = file.read_bytes()
+        digest = hashlib.sha256(data).digest()
+        if digest in seen:
+            raise SystemExit(f"{file.name} 重复使用其他角色的图集")
+        seen.add(digest)
         if not data.startswith(b"\x89PNG\r\n\x1a\n") or struct.unpack(">II", data[16:24]) != size:
             raise SystemExit(f"{file.name} 图集尺寸错误")
         offset = 8
@@ -41,4 +69,4 @@ for prefix, size in [("play", (96 * 16, 96 * 10)), ("growth", (384 * 5, 384))]:
             offset = end + 4
         if not data.endswith(b"IEND\xae\x42\x60\x82"):
             raise SystemExit(f"{file.name} PNG 末尾不完整")
-print("iOS 头像资源通过，36 个角色，10 组动作，5 个成长阶段")
+print("iOS 头像资源通过，54 个角色，11 组动作，5 个成长阶段")

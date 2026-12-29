@@ -22,13 +22,23 @@ final class AlertDelegate: NSObject, UNUserNotificationCenterDelegate, @unchecke
     static let shared = AlertDelegate()
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
-        [.banner, .list]
+        []
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { return }
+        let key = response.notification.request.identifier
+        await MainActor.run { AlertNavigation.shared.open(key) }
     }
 }
 
+extension Notification.Name {
+    static let dockletRequestOpened = Notification.Name("docklet.request.opened")
+}
+
 struct AlertPreferences: View {
-    @AppStorage("session.alerts") private var alerts = false
-    @AppStorage("session.live") private var live = true
+    @AppStorage("docklet.session.alerts") private var alerts = false
+    @AppStorage("docklet.session.live") private var live = true
     @State private var blocked = false
     @State private var requesting = false
 
@@ -37,7 +47,11 @@ struct AlertPreferences: View {
             Section {
                 Toggle("锁屏与灵动岛", isOn: $live)
                 Toggle("审批、提问与本轮结束", isOn: Binding(get: { alerts }, set: { enabled in
-                    guard enabled else { alerts = false; return }
+                    guard enabled else {
+                        alerts = false
+                        AlertNavigation.shared.reset()
+                        return
+                    }
                     requesting = true
                     Task {
                         defer { requesting = false }
@@ -67,33 +81,42 @@ struct AlertPreferences: View {
     private var previous: SessionSignal = .idle
     private var lastCount = 0
     private var requestID = ""
+    private var requestKeys: [String: String] = [:]
     private var since = Date()
     private var pendingEnd: Task<Void, Never>?
     private var update: Task<Void, Never>?
     private var lastUpdate = Date.distantPast
     private let key = UUID().uuidString
     private let tool: String
-    private let stationId: String
+    private let station: Data
+    private let entry: RemoteEntry
     private var convId: String
-    private let sid: String
+    private var resultKey: String?
     private let center = UNUserNotificationCenter.current()
 
-    init(tool: String, stationId: String = "", convId: String = "", sid: String = "") {
+    init(device: DeviceSession, stationID: String, entry: RemoteEntry) {
+        let tool = entry.tool
         let supported = ["codex", "claude", "pi", "opencode", "openai", "devin", "grok", "omp", "antigravity", "agy"]
         self.tool = supported.contains(tool.lowercased()) ? tool : "Docklet"
-        self.stationId = stationId
-        self.convId = convId
-        self.sid = sid
+        self.entry = entry
+        station = AlertDestination.stationKey(device: device, stationID: stationID)
+        convId = entry.conversation
     }
 
     func refresh(_ chat: RemoteChat) {
-        convId = chat.conversation
+        if convId != chat.conversation {
+            clear()
+            previous = .idle
+            pendingEnd?.cancel()
+            convId = chat.conversation
+        }
+        reconcileRequests(chat)
         let phase = SessionSignal.resolve(connected: chat.canWrite, requests: chat.requests.map { $0.number("kind") },
                                           running: chat.running, failed: chat.taskFailed)
         let count = chat.requests.count
         let request = chat.requests.first?.string("request_id") ?? ""
         let changed = previous != phase || request != requestID
-        if phase == .disconnected {
+        if phase == .disconnected || (chat.groupManaged && !phase.pending) {
             pendingEnd?.cancel()
             previous = .idle
             requestID = ""
@@ -111,7 +134,7 @@ struct AlertPreferences: View {
         if changed {
             pendingEnd?.cancel()
             since = Date()
-            clear()
+            removeResult()
         }
         if phase == .idle {
             guard old == .working else {
@@ -125,9 +148,9 @@ struct AlertPreferences: View {
             }
             return
         }
-        if changed && (phase.pending || phase == .failed) { notify(phase) }
+        if changed && phase == .failed { notify(phase) }
         if phase == .failed { end(.failed); return }
-        guard UserDefaults.standard.object(forKey: "session.live") as? Bool ?? true,
+        guard UserDefaults.standard.object(forKey: "docklet.session.live") as? Bool ?? true,
               ActivityAuthorizationInfo().areActivitiesEnabled else { end(nil); return }
         let value = ActivityContent(state: SessionAttributes.ContentState(phase: phase, pending: count, since: since),
                                     staleDate: Date().addingTimeInterval(300))
@@ -139,37 +162,55 @@ struct AlertPreferences: View {
         }
     }
 
-    private func notify(_ phase: SessionSignal) {
-        guard UserDefaults.standard.bool(forKey: "session.alerts") else { return }
+    // 每项请求独立撤回。设备通知只携带随机标识，点开后必须仍是同一条待办。
+    private func reconcileRequests(_ chat: RemoteChat) {
+        let requests = chat.canWrite ? chat.requests : []
+        let ids = Set(requests.map { $0.string("request_id") })
+        let expired = requestKeys.keys.filter { !ids.contains($0) }
+        remove(expired.compactMap { requestKeys.removeValue(forKey: $0) })
+        for request in requests {
+            let id = request.string("request_id")
+            guard !id.isEmpty, requestKeys[id] == nil else { continue }
+            let token = UUID().uuidString
+            requestKeys[id] = token
+            notify(request.number("kind") == 1 ? .approval : .question, identifier: token, request: request)
+        }
+        chat.notificationKeys = requestKeys
+    }
+
+    private func notify(_ phase: SessionSignal, identifier: String? = nil, request: Fields? = nil) {
+        guard UIApplication.shared.applicationState != .active,
+              UserDefaults.standard.bool(forKey: "docklet.session.alerts") else { return }
+        let token = identifier ?? UUID().uuidString
+        if identifier == nil { resultKey = token }
+        let target = AlertDestination(id: token, station: station, entry: entry, conversation: convId, request: request)
+        AlertNavigation.shared.save(target)
         let content = UNMutableNotificationContent()
-        let custom = stationId.isEmpty ? nil : AgentIdentities.lookup(stationId: stationId, convId: convId, sid: sid, tool: tool)
-        content.title = custom?.name ?? tool
+        content.title = tool
         content.body = phase.label
         content.threadIdentifier = key
         if phase.pending { content.sound = .default }
-        if let custom {
-            let mood = switch phase {
-            case .finished: "done"
-            case .failed: "failed"
-            case .working: "working"
-            case .approval: "approval"
-            case .question: "question"
-            default: "idle"
-            }
-            if let png = PixelImageRenderer.notificationPNG(slot: custom.portrait, mood: mood, stage: custom.growth.stage) {
-                let url = FileManager.default.temporaryDirectory.appendingPathComponent("docklet-avatar-\(UUID().uuidString).png")
-                if (try? png.write(to: url, options: .atomic)) != nil,
-                   let attachment = try? UNNotificationAttachment(identifier: "avatar", url: url, options: nil) {
-                    content.attachments = [attachment]
-                }
-            }
+        center.add(UNNotificationRequest(identifier: token, content: content, trigger: nil)) { error in
+            if error != nil { Task { @MainActor in AlertNavigation.shared.remove([token]) } }
         }
-        center.add(UNNotificationRequest(identifier: key, content: content, trigger: nil), withCompletionHandler: nil)
+    }
+
+    private func remove(_ identifiers: [String]) {
+        guard !identifiers.isEmpty else { return }
+        AlertNavigation.shared.remove(identifiers)
+        center.removePendingNotificationRequests(withIdentifiers: identifiers)
+        center.removeDeliveredNotifications(withIdentifiers: identifiers)
+    }
+
+    private func removeResult() {
+        if let resultKey { remove([resultKey]) }
+        resultKey = nil
     }
 
     private func clear() {
-        center.removePendingNotificationRequests(withIdentifiers: [key])
-        center.removeDeliveredNotifications(withIdentifiers: [key])
+        removeResult()
+        remove(Array(requestKeys.values))
+        requestKeys.removeAll()
     }
 
     private func end(_ phase: SessionSignal?) {

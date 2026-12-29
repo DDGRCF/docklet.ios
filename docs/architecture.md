@@ -8,7 +8,7 @@
 
 ## 0.5 登录与工作站目录
 
-系统浏览器从 /auth/github/start 开始，Relay 处理 GitHub 的 state 和授权码，最终回到 sidekick://auth/callback。客户端检查每次随机生成的 nonce 和一次性 code，向同一 HTTPS 源的 /auth/token/exchange 换取令牌。202 表示需要二次验证，使用 /auth/totp/verify，首次绑定则使用 /auth/totp/enroll 与 /auth/totp/confirm。恢复码仅在确认页展示，不写入钥匙串。
+系统浏览器从 /auth/github/start 开始，Relay 处理 GitHub 的 state 和授权码，最终回到 docklet://auth/callback。客户端检查每次随机生成的 nonce 和一次性 code，向同一 HTTPS 源的 /auth/token/exchange 换取令牌。202 表示需要二次验证，使用 /auth/totp/verify，首次绑定则使用 /auth/totp/enroll 与 /auth/totp/confirm。恢复码仅在确认页展示，不写入钥匙串。
 
 登记前使用 CryptoKit 生成 X25519 设备密钥，仅向 /devices/pair 提交公钥。登记返回的设备令牌、私钥和中继地址整体写入仅限本机解锁时可读的 Keychain 项。GET /devices 仅展示未吊销的 bridge。临近过期或凭据被拒时，通过 /auth/token/refresh 轮换并持久化，只重试一次。多窗口共享 AccountModel，串行处理登录和刷新，避免重放。退出先清除本机凭据，再通知中继注销刷新令牌。离线示例有独立入口。
 
@@ -16,15 +16,21 @@ scripts/test-relay 使用合成输入检查请求路径、响应、错误处理�
 
 ## 0.7 会话通道
 
-RelayClient 只把登记号或六位码和手机设备 ID 交给中继，一次性 PSK 留在设备端。扫码时先检查中继来源，再检查中继返回的公钥与二维码一致。手动配对使用中继返回的公钥。两种方式均在 Noise 验证和 Hello 完成后才保存绑定。
+只接受 v2 二维码。客户端先比对中继来源、工作站公钥和操作类型。登录授权走 /auth/device/approve，等待对应公钥的工作站上线。配对走 /devices/enroll/approve，核对登记号和返回公钥。一次性 PSK 只用于握手，Noise 与 Hello 成功后才固定公钥。
 
-每次打开工作站使用独立的 BridgeLink。WebSocket 的 L1 注册完成后，二进制消息前 16 字节标识对端。请求按递增编号配对，单写队列保持密文顺序。超时会断开该连接并结束所有未完成请求。重新连接按会话补读消息，重新查询配置，不自动重放发送或审批。当前同一设备一次使用一个工作站连接。
+DeviceRelay 按设备共享一条中继 WebSocket，按对端设备标识分发给各窗口的 BridgeLink。每个工作站同一时刻只接入一个窗口，独立维护请求号、密文顺序与订阅。关闭一个窗口不会断开其他工作站，最后一个窗口退出后释放连接。重连不重放发送或审批。工作站必须声明当前协议要求的五项能力。历史恢复先尝试 attach_existing，只有明确的 NOT_FOUND 才为可恢复记录启动会话。
 
 RemoteChat 对实时消息和历史页按序号合并。订阅前挂接事件处理器，延迟到达的历史页不会覆盖已经收到的同序号消息。分页用最早消息的序号和 ID 作锚点。事件跳号、历史改写及会话身份变化会重取最新页。置顶和归档只保存按设备和工作站区分的散列标识。
 
+## 预览管理
+
+`WindowGroup` 中每个窗口持有自己的 `PreviewRouter`，从该窗口的当前面板展示同一套导航。预览中的文件由相应的只读副本持有，控制器退出后释放。每次请求使用独立的 UUID，重复操作不会创建第二份预览。工作区完整文件复用前仍按会话、路径和版本重新授权。交接回执按 `context_status` 展示，`handed_over_prompt` 只供查看，不从正文推断状态。
+
 ## 0.8 本地记录
 
-DeviceLibrary 使用系统 SQLite3。下载记录表以工作站和媒体 ID 为联合主键，保存名称、大小、下载时间与 SHA-256。写入和按工作站淘汰超过 100 条的旧记录共用事务。文件原件仅用于临时预览。按中继、用户与手机登记标识划分目录，设置 iOS 完整文件保护并排除备份。聊天草稿延迟 300 毫秒写入，清空、切换会话、断线和窗口转为非活动时立即提交待写内容。终端输入和引用不写数据库。用户可保存当前加载的会话快照，列表仅读取摘要，打开时才解码消息。离线副本不参与远程游标计算。退出账号会关闭并删除对应目录，已失效的存储对象拒绝后续写入。
+本机只读取当前格式。设备凭据包含明确的公钥字典，未配对时为空。离线副本必须记录工具，头像资料必须包含完整的成长记录。置顶和归档分别使用独立偏好键和规范 JSON 数组，不读取旧偏好键。
+
+DeviceLibrary 使用系统 SQLite3。下载记录表以工作站和媒体 ID 为联合主键，保存名称、大小、下载时间与 SHA-256。写入和按工作站淘汰超过 100 条的旧记录共用事务。文件原件仅用于临时预览。按中继、用户与手机登记标识划分目录，设置 iOS 完整文件保护并排除备份。聊天草稿延迟 300 毫秒写入，清空、切换会话、断线和窗口转为非活动时立即提交待写内容。MessageDraft 以 JSON 保存正文、引用摘录、文件路径和只读会话身份。提交前再次查询工作站核对引用。未确认的消息与新草稿分开，失败时不覆盖新文字。终端输入、审批意见与表单答案不写入草稿库。用户可保存当前加载的会话快照，列表仅读取摘要，打开时才解码消息。离线副本不参与远程游标计算。退出账号会关闭并删除对应目录，已失效的存储对象拒绝后续写入。
 
 ## 技术栈
 
@@ -45,18 +51,18 @@ DeviceLibrary 使用系统 SQLite3。下载记录表以工作站和媒体 ID 为
 
 应用入口位于 App/。后续按登录、工作站、会话列表和聊天拆分 Features/。Swift 负责 URLSession、Keychain、持久化和展示，Rust 核心只消费字节与状态事件，在 Linux 上运行互操作测试。界面通过 Session 读取数据，不直接操作套接字。
 
-长会话先测 SwiftUI 的滚动和内存表现，有瓶颈再评估 UICollectionView。Markdown 先用 AttributedString，代码高亮评估 Tree-sitter。Foundation Models 仅在系统和设备支持时提供可选功能，远程会话不依赖本机模型。
+长会话先测 SwiftUI 的滚动和内存表现，有瓶颈再评估 UICollectionView。Markdown 先用 AttributedString，代码高亮评估 Tree-sitter。伙伴动作由独立 actor 管理。D3Archive 仅在校验固定摘要后解析随包分词器、图常量和量化参数，D3MLX 用 MLX Swift 实现双向注意力、因果 DeltaNet 和两个分类头。关闭模型不影响会话。
 
 独立仓库构建不能依赖相邻目录。引入协议时从服务端固定提交复制 proto 和测试向量，记录来源提交及 SHA-256。生成文件不手改。升级时同时核对服务端设计、重新生成类型并运行互操作测试。
 
 ## V3 连接与恢复
 
-基线为 [Rust 服务端设计](https://github.com/DDGRCF/sidekick.server/blob/8dde2827c4d40413818fe92712799e869cc7c117/docs/design-v3.md)。以下路径相对服务端仓库。
+以主仓库的 `server/docs/design-v3.md` 和 `server/proto/docklet/v1/remote.proto` 为准。iOS 独立构建使用 [本地协议副本](../Rust/README.md)。
 
 1. 登录后注册本机。首次配对扫描工作站二维码，核对指纹，通过 XXpsk3 完成握手后固定对端公钥。重连使用 KK。公钥不匹配时停止连接，提示重新核实工作站。两种握手均使用 25519_ChaChaPoly_BLAKE2s，测试向量在 `fixtures/noise/interop_vectors.json`。
 2. 出站按 Frame 序列化、分块、逐块加密、WSS 发送的顺序处理。按 `src/noise/chunk.rs` 限制每块载荷 60,000 字节、单帧 8 MiB、待重组消息 64 条。
-3. `proto/sidekick/v1/remote.proto` 中的 v1 是命名空间。每条新连接都用 `Frame.version = 3`，首个请求 Hello 声明 `chat_identity_v2`。成功前禁止读取历史或执行操作。请求号为递增正数，响应按 reply_to 匹配，事件和单向 Presence 的两个编号都为零。
-4. 首屏用 before_seq = 0，向前翻页用 before_seq。按 conversation_id 隔离消息，同一窗口按请求代次丢弃过期的分页结果。草稿 revision 属于 turn_id，连接内的 event_seq 不能充当恢复游标。
+3. `proto/docklet/v1/remote.proto` 中的 v1 是命名空间。每条新连接都用 `Frame.version = 3`，首个请求 Hello 声明 `chat_identity_v2`，工作站回应必须包含 `chat_identity_v2`、`input_delivery_v1`、`native_access_v1`、`agent_group_v2` 和 `agent_reference_v1`。成功前禁止读取历史或执行操作。请求号为递增正数，响应按 reply_to 匹配，事件和单向 Presence 的两个编号都为零。
+4. 首屏用 before_seq = 0，向前翻页用 before_seq。按 conversation_id 隔离消息，缺少会话归属的消息不入库。同一窗口按请求代次丢弃过期的分页结果。草稿要求非空 turn_id 和正 revision。连接内的 event_seq 必须为正，不能充当恢复游标。
 5. 前台断线后分别等待 1、3、8 秒尝试重新握手，也可手动重连。保留打开会话的消息，清空连接事件水位和流式草稿，用最后的消息序号作为 subscribe.after_seq。服务端要求重置、事件缺失或会话标识切换时重新获取首屏。游标不落盘。发送后断线且结果未知时，先核对历史，由用户决定是否重发。
 
 ## 分阶段验收
@@ -70,10 +76,12 @@ DeviceLibrary 使用系统 SQLite3。下载记录表以工作站和媒体 ID 为
 
 投屏 v5 使用 V3 帧 92、93 协商。工作站返回 offer，接收端只协商接收视频和可选输入通道。answer 和 poll 捎带第 0 条媒体线上的 ICE，每端最多 32 条。使用 WebRTC 159.0.0 的 Metal 接收视图，未配置外部 STUN 或 TURN，不保存媒体、信令和输入。仅共享选项页可以发起连接。
 
-实时活动只保存白名单工具名、状态、计时起点和待处理数。通知权限与实时活动分开管理。对话断开时清理本机通知并结束活动。进程重启时清理上次遗留活动。
+点通知时用本机保存的随机键查找仍有效的设备、工作站、对话与请求摘要。冷启动等待登录和订阅恢复，失效目标不再打开请求。前台只更新标题栏。实时活动只保存白名单工具名、状态、计时起点和待处理数。通知权限与实时活动分开管理。对话断开时清理本机通知并结束活动。进程重启时清理上次遗留活动。
 
 ## 远程终端
 
 BridgeLink 按会话 ID 分发事件，宽屏聊天和侧边终端共用已配对的连接。终端订阅 STREAM_PTY，PTYStream 将原始字节交给 SwiftTerm 1.17.0，保留跨包的 ANSI 序列和 UTF-8 字符。键盘及应用启用的鼠标事件通过 pty_write 顺序发送，每次最多 64 KiB。断线后清空待发送输入，重连重新订阅。窗口变化合并 160 毫秒后发送 pty_resize，使用 force=false，工作站报告本地已连接时暂停请求。远程转义序列不能读写系统剪贴板或自动打开链接。
+
+Codex 共享终端在原订阅上增加或移除 PTY 流，保留聊天与审批。独立 Shell 使用单独的会话。
 
 同一终端面板内，TerminalTabs 为每个已打开的标签保留独立订阅和 SwiftTerm 视图。切换标签后只有当前视图接收键盘输入，其他标签收到新输出时显示圆点。iPad 分屏变窄时隐藏侧边终端，恢复宽屏后重新显示。离开终端面板、主动断开其他标签或退出工作站时释放相应订阅。网络断开后仅保留当前标签供重新连接，其他标签可从会话列表重新打开。工作站关闭 PTY 可能导致独立 Shell 中的任务结束。

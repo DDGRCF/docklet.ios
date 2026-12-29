@@ -1,10 +1,10 @@
 import SwiftUI
 import PhotosUI
-import QuickLook
 import UniformTypeIdentifiers
 
 struct AttachmentSelection: Identifiable {
     let id = UUID()
+    var prepared: [PreviewFile] = []
     var files: [URL] = []
     var photos: [PhotosPickerItem] = []
 }
@@ -16,7 +16,7 @@ struct AttachmentReview: View {
     @Environment(\.dismiss) private var dismiss
     @State private var files: [PreviewFile] = []
     @State private var errors: [String] = []
-    @State private var preview: URL?
+    @Environment(PreviewRouter.self) private var previews
     @State private var loading = true
     @State private var started = false
     @State private var uploading = false
@@ -28,7 +28,7 @@ struct AttachmentReview: View {
                     ForEach(files) { item in
                         HStack(spacing: 8) {
                             Button {
-                                preview = item.url
+                                previews.open(item)
                             } label: {
                                 AttachmentLabel(name: item.name, size: item.size, thumbnail: nil)
                             }.buttonStyle(.plain)
@@ -77,7 +77,6 @@ struct AttachmentReview: View {
                     Button("取消") { dismiss() }.disabled(uploading)
                 }
             }
-            .quickLookPreview($preview)
             .task { await prepare() }
         }
         .interactiveDismissDisabled(uploading)
@@ -87,6 +86,7 @@ struct AttachmentReview: View {
         guard !started else { return }
         started = true
         defer { loading = false }
+        files = selection.prepared
         for url in selection.files {
             guard !Task.isCancelled else { return }
             do {

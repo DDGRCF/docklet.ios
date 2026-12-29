@@ -23,7 +23,7 @@ final class AccountModel {
     private func attachLibrary(_ device: DeviceSession) {
         let scope = [device.origin.absoluteString, device.tokens.user_id ?? "", device.tokens.device_id ?? ""]
         let key = SHA256.hash(data: Data(scope.joined(separator: "\u{0}").utf8)).map { String(format: "%02x", $0) }.joined()
-        let folder = URL.applicationSupportDirectory.appending(path: "Sidekick/Devices").appending(path: key)
+        let folder = URL.applicationSupportDirectory.appending(path: "Docklet/Devices").appending(path: key)
         library = DeviceLibrary(directory: folder)
     }
     private var restored = false
@@ -130,9 +130,8 @@ final class AccountModel {
     func remember(_ station: Station, key: Data, for device: DeviceSession) throws {
         guard var updated = session, updated.origin == device.origin,
               updated.tokens.device_id == device.tokens.device_id else { throw RelayFailure.expired }
-        var pins = updated.pins ?? [:]
-        pins[station.id] = key
-        updated.pins = pins
+        guard updated.pins[station.id].map({ $0 == key }) ?? true else { throw RelayFailure.invalidData }
+        updated.pins[station.id] = key
         try vault.save(updated)
         session = updated
         stations = [station] + (stations ?? []).filter { $0.id != station.id }
@@ -162,6 +161,8 @@ final class AccountModel {
         try library?.erase()
         library = nil
         try vault.clear()
+        if let session { DeviceRelay.disconnect(session) }
+        AlertNavigation.shared.reset()
         session = nil
         stations = nil
         screen = .login

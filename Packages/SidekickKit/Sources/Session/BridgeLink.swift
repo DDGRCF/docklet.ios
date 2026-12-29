@@ -1,90 +1,59 @@
 import Foundation
 
-// One instance per socket generation. Never replay a request on another channel.
+/// 一次工作站连接独占一个 Noise 通道。断线后不把请求重放到新通道。
 @MainActor
-final class BridgeLink: ChatChannel {
-    private let connection: URLSession
-    private let socket: URLSessionWebSocketTask
+final class BridgeLink: ChatChannel, RelayPeer {
+    private let relay: DeviceRelay
     private let tunnel: Tunnel
-    private let peer: Data
-    private let phone: String
+    let peer: Data
     private var sequence = 0
+    private var handshake: CheckedContinuation<Void, Error>?
     private var pending: [Int: CheckedContinuation<String, Error>] = [:]
     private var deadlines: [Int: Task<Void, Never>] = [:]
-    private var reader: Task<Void, Never>?
-    private var heartbeat: Task<Void, Never>?
-    private var writer: Task<Void, Never>?
-    private var queue: [Data] = []
+    private var subscriptions = Set<String>()
     private var closed = false
     var listeners: [String: (Fields) -> Void] = [:]
     var disconnected: (() -> Void)?
 
     init(device: DeviceSession, id: String, pin: Data, psk: Data?) throws {
-        guard let uuid = UUID(uuidString: id), let deviceID = device.tokens.device_id,
-              var parts = URLComponents(url: device.origin, resolvingAgainstBaseURL: false),
-              parts.scheme == "https" else { throw LinkError.invalid }
-        parts.scheme = "wss"
-        parts.path = "/ws/device"
-        guard let url = parts.url else { throw LinkError.invalid }
-        var request = URLRequest(url: url, timeoutInterval: 30)
-        request.setValue("Bearer " + device.tokens.access_token, forHTTPHeaderField: "Authorization")
-        request.setValue("3", forHTTPHeaderField: "X-OMS-Protocol")
-        connection = URLSession(configuration: .ephemeral, delegate: RejectRedirects(), delegateQueue: nil)
-        socket = connection.webSocketTask(with: request)
-        socket.maximumMessageSize = 1024 * 1024
-        phone = deviceID
+        guard let uuid = UUID(uuidString: id) else { throw LinkError.invalid }
         peer = withUnsafeBytes(of: uuid.uuid) { Data($0) }
         tunnel = try Tunnel(secret: device.privateKey, pinned: pin, psk: psk)
+        relay = try DeviceRelay.shared(for: device)
     }
 
     func start() async throws -> Fields {
         let watchdog = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(25))
-            if !Task.isCancelled { self?.stop() }
+            try? await Task.sleep(for: .seconds(15))
+            if !Task.isCancelled { self?.stop(reason: .handshake) }
         }
         defer { watchdog.cancel() }
-        socket.resume()
-        let registration: Fields = ["device_id": phone, "kind": "phone", "protocol_version": 1]
-        try await socket.send(.string(try Self.json(registration)))
-        guard case .string(let text) = try await socket.receive(), try Self.fields(text).flag("ok")
-        else { throw LinkError.handshake }
-        try await socket.send(.data(peer + tunnel.begin()))
-        while true {
-            let incoming = try await socket.receive()
-            if case .string = incoming { try receive(incoming); continue }
-            guard case .data(let data) = incoming, data.starts(with: peer) else { continue }
-            if let last = try tunnel.finish(packet: Data(data.dropFirst(16))) {
-                try await socket.send(.data(peer + last))
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                guard !closed, handshake == nil, sequence == 0 else {
+                    continuation.resume(throwing: LinkError.offline)
+                    return
+                }
+                handshake = continuation
+                do { try relay.attach(self) }
+                catch {
+                    handshake = nil
+                    continuation.resume(throwing: error)
+                }
             }
-            break
+            let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
+            let hello = try await call("hello", ["agent": "docklet-ios/" + version,
+                "capabilities": WorkstationProtocol.required + ["terminal", "history", "native_pty_v1", "desktop_sessions_v1"]], "hello")
+            try WorkstationProtocol.validate(hello)
+            return hello
+        } onCancel: { [weak self] in
+            Task { @MainActor in self?.stop() }
         }
-        reader = Task { [weak self, socket] in
-            do {
-                while !Task.isCancelled {
-                    let packet = try await socket.receive()
-                    guard let self else { return }
-                    try self.receive(packet)
-                }
-            } catch { self?.stop() }
-        }
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
-        let hello = try await call("hello", ["agent": "sidekick-ios/" + version,
-            "capabilities": ["chat_identity_v2", "terminal", "history", "native_pty_v1",
-                             "desktop_sessions_v1", "agent_group_v1", "input_delivery_v1"]], "hello")
-        guard (hello["capabilities"] as? [String])?.contains("chat_identity_v2") == true else { throw LinkError.handshake }
-        heartbeat = Task { [weak self, socket] in
-            do {
-                while !Task.isCancelled {
-                    try await Task.sleep(for: .seconds(20))
-                    try await socket.send(.string(#"{"ping":true}"#))
-                }
-            } catch { self?.stop() }
-        }
-        return hello
     }
 
-    private static func json(_ value: Fields) throws -> String {
-        String(decoding: try JSONSerialization.data(withJSONObject: value), as: UTF8.self)
+    func relayReady() {
+        do { try relay.send([tunnel.begin()], from: self) }
+        catch { stop(reason: .handshake) }
     }
 
     private static func fields(_ json: String) throws -> Fields {
@@ -92,81 +61,77 @@ final class BridgeLink: ChatChannel {
         return value
     }
 
+    private func send(_ kind: String, _ body: Fields) throws -> Int {
+        sequence += 1
+        let raw = try JSONSerialization.data(withJSONObject: ["id": String(sequence), "version": 3, kind: body])
+        let frames = try tunnel.seal(json: String(decoding: raw, as: UTF8.self))
+        try relay.send(frames, from: self)
+        return sequence
+    }
+
     func call(_ kind: String, _ body: Fields = [:], _ response: String = "ack") async throws -> Fields {
         try Task.checkCancellation()
         guard !closed else { throw LinkError.offline }
-        guard pending.count < 32, queue.count < 140 else { throw LinkError.limit }
-        sequence += 1
-        let id = sequence
-        let json = try Self.json(["id": String(id), "version": 3, kind: body])
-        let frames: [Data]
-        do { frames = try tunnel.seal(json: json) } catch { stop(); throw LinkError.invalid }
+        guard pending.count < 32 else { throw LinkError.limit }
+        let id: Int
+        do { id = try send(kind, body) }
+        catch { stop(); throw error }
+        let sid = body.string("session_id")
+        if kind == "subscribe", !sid.isEmpty { subscriptions.insert(sid) }
+        if kind == "unsubscribe" { subscriptions.remove(sid) }
+        let restoring = kind == "start_session" && !body.string("resume_conversation_id").isEmpty
         let reply: String = try await withCheckedThrowingContinuation { continuation in
             pending[id] = continuation
             deadlines[id] = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(60))
+                try? await Task.sleep(for: .seconds(restoring ? 120 : 60))
                 if !Task.isCancelled { self?.stop(reason: .timeout) }
             }
-            queue.append(contentsOf: frames)
-            if writer == nil { writer = Task { [weak self] in await self?.drain() } }
         }
         let value = try Self.fields(reply)
         if let error = value["error"] as? Fields {
             if kind == "agent_group" { throw GroupRequestError(code: error.number("code")) }
+            if kind == "start_session", body["attach_existing"] != nil, error.number("code") == 2 {
+                throw AttachError.notFound
+            }
             throw LinkError.rejected(error.string("message"))
         }
         guard let result = value[response] as? Fields else { throw LinkError.invalid }
         return result
     }
 
-    private func drain() async {
-        defer { writer = nil }
-        do {
-            while !queue.isEmpty {
-                let frame = queue.removeFirst()
-                try await socket.send(.data(peer + frame))
-            }
-        } catch { stop() }
-    }
-
-    private func receive(_ packet: URLSessionWebSocketTask.Message) throws {
-        switch packet {
-        case .string(let text):
-            let control = try Self.fields(text)
-            let unavailable = control.string("error") == "peer_offline"
-            let offline = control.string("event") == "updated" && !control.flag("online")
-            if unavailable || offline,
-               let id = UUID(uuidString: control.string(unavailable ? "to_device_id" : "device_id")),
-               withUnsafeBytes(of: id.uuid, { Data($0) }) == peer { throw LinkError.offline }
-        case .data(let data):
-            guard data.starts(with: peer), let json = try tunnel.open(packet: Data(data.dropFirst(16))) else { return }
-            let value = try Self.fields(json)
-            guard value.number("version") == 3 else { throw LinkError.invalid }
-            let reply = value.number("reply_to")
-            if reply > 0 {
-                deadlines.removeValue(forKey: reply)?.cancel()
-                pending.removeValue(forKey: reply)?.resume(returning: json)
-            } else if value.number("id") == 0, let update = value["event"] as? Fields {
-                dispatch(update)
-            }
-        @unknown default: throw LinkError.invalid
+    func receive(_ packet: Data) throws {
+        if let handshake {
+            // 同一设备重新打开工作站时，忽略上一条通道已在路上的加密事件。
+            if packet.first == 0x03 { return }
+            if let last = try tunnel.finish(packet: packet) { try relay.send([last], from: self) }
+            self.handshake = nil
+            handshake.resume()
+            return
+        }
+        guard let json = try tunnel.open(packet: packet) else { return }
+        switch try WorkstationProtocol.incoming(Self.fields(json)) {
+        case .response(let reply):
+            deadlines.removeValue(forKey: reply)?.cancel()
+            pending.removeValue(forKey: reply)?.resume(returning: json)
+        case .event(let update):
+            dispatch(update)
         }
     }
 
     func stop(reason: LinkError = .offline) {
         guard !closed else { return }
         closed = true
+        // 其他工作站仍可能复用中继，关窗时主动释放该工作站的流。
+        for sid in subscriptions { _ = try? send("unsubscribe", ["session_id": sid]) }
+        subscriptions.removeAll()
         listeners.removeAll()
-        reader?.cancel()
-        writer?.cancel()
-        heartbeat?.cancel()
-        socket.cancel(with: .goingAway, reason: nil)
-        connection.invalidateAndCancel()
+        relay.detach(self)
+        handshake?.resume(throwing: reason)
+        handshake = nil
         for timer in deadlines.values { timer.cancel() }
         for item in pending.values { item.resume(throwing: reason) }
         pending.removeAll()
         deadlines.removeAll()
-        queue.removeAll()
         disconnected?()
     }
 }

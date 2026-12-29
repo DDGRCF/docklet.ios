@@ -94,11 +94,17 @@ struct GroupPortrait: View {
 
 /// 每位成员只看自己收到的公开问题和回复。离场即销毁，普通会话和群聊不共享模型上下文。
 @MainActor final class GroupReactions {
-    private let controllers = ["pi": AgentAvatarController(), "codex": AgentAvatarController(), "claude": AgentAvatarController()]
+    private var controllers: [String: AgentAvatarController] = [:]
     private var window = GroupDecisionWindow()
     private var visible = false
+    private(set) var epoch = UUID()
 
-    func controller(_ tool: String) -> AgentAvatarController? { controllers[tool] }
+    func controller(_ tool: String) -> AgentAvatarController? {
+        if let controller = controllers[tool] { return controller }
+        let controller = AgentAvatarController()
+        controllers[tool] = controller
+        return controller
+    }
 
     func setVisible(_ value: Bool) {
         visible = value
@@ -106,49 +112,54 @@ struct GroupPortrait: View {
     }
 
     func clear() {
+        epoch = UUID()
         window = GroupDecisionWindow()
-        for controller in controllers.values { controller.forgetDialogue() }
+        for controller in controllers.values { controller.dialogue.clear() }
     }
 
     private var enabled: Bool {
-        visible && AvatarInstallation.shared.enabled && !UIAccessibility.isReduceMotionEnabled
+        visible && !UIAccessibility.isReduceMotionEnabled
     }
 
     func sent(previous: AgentRoom, current: AgentRoom, command: Fields, faces: GroupFaces, sessions: [GroupSession]) {
-        guard visible else { return }
+        guard enabled else { clear(); return }
+        for controller in controllers.values { controller.dialogue.interrupt() }
         let configured = Set(current.members.filter { faces.identity(current, $0) != nil })
         guard window.accept(previous: previous, current: current, request: command.string("request_id"),
                             open: command.flag("allow_listeners"), configured: configured) else { return }
         for (tool, controller) in controllers {
-            controller.dialogue.interrupt()
             if window.listeners.contains(tool) { controller.onSend() }
         }
+        guard D3Dialogue.enabled else { clear(); return }
         observe(current, faces: faces, sessions: sessions)
     }
 
     func observe(_ room: AgentRoom, faces: GroupFaces, sessions: [GroupSession]) {
-        guard enabled else { clear(); return }
-        let active = room.typing
-        var configured = Set<String>()
-        let members = room.members.map { tool in
+        guard enabled, D3Dialogue.enabled else { return }
+        let active = Set(room.typing)
+        let profiles = room.profiles
+        var configured: Set<String> = []
+        var blocked: Set<String> = []
+        let members = room.members.map { tool -> D3Scene.Member in
             let identity = faces.identity(room, tool)
             if identity != nil { configured.insert(tool) }
-            return AgentIdentity.decisionMember(tool: tool, identity: identity,
-                                                state: active.contains(tool) ? "working" : "idle")
+            if let profile = profiles[tool], sessions.first(where: profile.matches)?.awaitingUser == true {
+                blocked.insert(tool)
+            }
+            return D3Scene.Member(tool: tool, portrait: identity?.portrait, growth: identity?.growth,
+                                  working: active.contains(tool))
         }
         let updates = window.observe(room, configured: configured)
+        for (tool, controller) in controllers where window.discarded || !window.listeners.contains(tool) || blocked.contains(tool) {
+            controller.dialogue.clear()
+        }
         for member in members {
             let tool = member.agent
-            guard let controller = controllers[tool] else { continue }
-            guard window.listeners.contains(tool) else { controller.forgetDialogue(); continue }
-            if let profile = room.profiles[tool], sessions.first(where: profile.matches)?.awaitingUser == true {
-                controller.dialogue.interrupt()
-                continue
-            }
-            guard let rows = updates[tool] else { continue }
-            let turns = rows.map { AvatarDecisionTurn(role: $0.role, agent: $0.agent, text: $0.text, audience: $0.audience) }
-            controller.dialogue.submitGroup(AvatarDecisionInput(scene: "group", member: member,
-                                                               peers: members.filter { $0.agent != tool }, turns: turns))
+            guard !blocked.contains(tool), let rows = updates[tool], let last = rows.last,
+                  let controller = controller(tool) else { continue }
+            if last.role == "assistant" { controller.onStreamChunk(chars: last.text.count) }
+            let turns = rows.map { D3Scene.Turn(role: $0.role, agent: $0.agent, text: $0.text, audience: $0.audience) }
+            controller.dialogue.submit(D3Scene(member: member, peers: members.filter { $0.agent != tool }, turns: turns))
         }
     }
 }

@@ -3,19 +3,31 @@ import XCTest
 
 final class CabinPlayTests: XCTestCase {
     func testCatalogAndSavedSlots() {
-        XCTAssertEqual(CabinCatalog.groups.map(\.count), [9,9,9,9])
+        XCTAssertEqual(CabinCatalog.groups.map(\.count), [9,9,9,9,9,9])
         let slots = CabinCatalog.groups.flatMap { $0 }
-        XCTAssertEqual(slots, Array(0..<36))
+        XCTAssertEqual(slots, Array(0..<54))
         XCTAssertTrue(slots.allSatisfy(CabinCatalog.valid))
-        XCTAssertEqual(Set(slots.map(CabinCatalog.name)).count, 36)
+        XCTAssertEqual(Set(slots.map(CabinCatalog.name)).count, 54)
         XCTAssertEqual(CabinCatalog.background(31), 0xFFE2F4DF)
-        XCTAssertEqual(CabinCatalog.background(4), PixelStack.character(slot: 4).bgArgb)
+        XCTAssertEqual(CabinCatalog.background(0), 0xFFDBF6EB)
+        XCTAssertEqual(CabinCatalog.background(1), 0xFFFFF0D5)
         XCTAssertTrue(CabinCatalog.valid(1))
         XCTAssertFalse(CabinCatalog.valid(6000))
-        XCTAssertEqual(CabinCatalog.restored(36), 18)
-        XCTAssertEqual(CabinCatalog.name(36), "cube_bot")
-        XCTAssertNil(CabinCatalog.restored(37))
-        XCTAssertEqual(CabinCatalog.visible(CabinCatalog.groups[1], selected: 17, expanded: false), [9,10,17])
+        XCTAssertFalse(CabinCatalog.valid(-1))
+        XCTAssertFalse(CabinCatalog.valid(54))
+        XCTAssertEqual(CabinCatalog.name(0), "panda")
+        XCTAssertEqual(CabinCatalog.name(1), "capybara")
+        XCTAssertEqual(CabinCatalog.name(36), "leiyi")
+        XCTAssertEqual(CabinCatalog.name(53), "pet_fox")
+        XCTAssertTrue(CabinCatalog.grounded(1))
+        XCTAssertFalse(CabinCatalog.grounded(36))
+        XCTAssertTrue(CabinCatalog.grounded(53))
+        XCTAssertEqual(CabinCatalog.defaultSlot(for: "pi"), 5)
+        XCTAssertEqual(CabinCatalog.defaultSlot(for: "codex"), 4)
+        XCTAssertEqual(CabinCatalog.defaultSlot(for: "claude"), 3)
+        XCTAssertEqual(CabinCatalog.defaultSlot(for: "agy"), 1)
+        XCTAssertEqual(CabinClip.allCases.count, 11)
+        XCTAssertEqual(CabinClip.signature.rawValue, 10)
     }
 
     func testHandsAndBodyHaveSeparateReactions() {

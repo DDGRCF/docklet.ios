@@ -4,6 +4,8 @@ struct ChatTools: View {
     let panel: ChatPanel
     let chat: RemoteChat
     let space: RemoteWorkspace
+    var closePanel: (() -> Void)? = nil
+    var showRequest: ((String) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var transferTask: Task<Void, Never>?
     @State private var contextError: String?
@@ -17,6 +19,7 @@ struct ChatTools: View {
     @State private var proposedLevel: (model: String, value: String)?
     @State private var choosingModel = false
     @State private var modelSearch = ""
+    @Environment(PreviewRouter.self) private var previews
 
     var body: some View {
         NavigationStack {
@@ -34,8 +37,13 @@ struct ChatTools: View {
                 case .btw: aside
                 case .compact: compact
                 case .request:
-                    if let item = chat.requests.first, item.number("kind") != 1 {
-                        RuntimeForm(chat: chat, item: item).id(item.string("request_id"))
+                    if let item = chat.requests.first, let draft = chat.answers[item.string("request_id")] {
+                        if item.number("kind") == 1 {
+                            InlineApproval(chat: chat, item: item, draft: draft).id(ObjectIdentifier(draft))
+                                .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
+                        } else {
+                            RuntimeForm(chat: chat, item: item, draft: draft).id(ObjectIdentifier(draft))
+                        }
                     }
                 }
             }
@@ -44,6 +52,25 @@ struct ChatTools: View {
             .background(panel == .request ? SidekickStyle.paper : SidekickStyle.sidebar)
             .navigationTitle(NSLocalizedString(panel.rawValue, comment: "")).navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                if panel == .request, chat.requests.count > 1, let showRequest {
+                    ToolbarItem(placement: .primaryAction) {
+                        Menu {
+                            ForEach(chat.requests.indices, id: \.self) { i in
+                                let request = chat.requests[i]
+                                let id = request.string("request_id")
+                                let title = request.string("title")
+                                Button { showRequest(id) } label: {
+                                    Label(title.isEmpty ? NSLocalizedString("工作站请求", comment: "") : title,
+                                          systemImage: i == 0 ? "checkmark" : (request.number("kind") == 1 ? "hand.raised" : "questionmark.bubble"))
+                                }
+                            }
+                        } label: {
+                            Label(String(chat.requests.count), systemImage: "list.bullet")
+                        }
+                        .disabled(chat.busy)
+                        .accessibilityIdentifier("requestQueue")
+                    }
+                }
                 if panel == .context {
                     ToolbarItem(placement: .primaryAction) {
                         Button("刷新改动", systemImage: "arrow.clockwise") { contextRevision += 1 }
@@ -53,7 +80,7 @@ struct ChatTools: View {
                 if panel == .config && (loading || chat.busy) {
                     ToolbarItem(placement: .primaryAction) { ProgressView().controlSize(.small) }
                 }
-                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() }.accessibilityIdentifier("closeTools") }
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { if let closePanel { closePanel() } else { dismiss() } }.accessibilityIdentifier("closeTools") }
             }
             .task(id: panel == .files ? text : String(contextRevision)) { await fetch() }
             .confirmationDialog(String(format: NSLocalizedString("更改会话权限为「%1$@」？", comment: ""), "\(modeName(mode))"), isPresented: Binding(
@@ -113,7 +140,7 @@ struct ChatTools: View {
     @ViewBuilder private var files: some View {
         TextField("搜索路径", text: $text).autocorrectionDisabled().textInputAutocapitalization(.never)
         NavigationLink(NSLocalizedString("浏览目录", comment: "")) {
-            FileBrowser(chat: chat, path: "", directory: true) { attach($0) }
+            FileBrowser(chat: chat, path: "") { attach($0) }
         }
         let rows = result.rows("files")
         ForEach(rows.indices, id: \.self) { i in
@@ -123,10 +150,18 @@ struct ChatTools: View {
                 Button("引用", systemImage: "at") { attach(path) }
                     .labelStyle(.iconOnly).buttonStyle(.borderless)
                     .frame(width: 44, height: 44).accessibilityLabel(String(format: NSLocalizedString("引用 %@", comment: ""), path))
-                NavigationLink {
-                    FileBrowser(chat: chat, path: path, directory: folder) { attach($0) }
-                } label: {
-                    Label(path, systemImage: folder ? "folder" : "doc").lineLimit(2).truncationMode(.middle)
+                if folder {
+                    NavigationLink {
+                        FileBrowser(chat: chat, path: path) { attach($0) }
+                    } label: {
+                        Label(path, systemImage: "folder").lineLimit(2).truncationMode(.middle)
+                    }
+                } else {
+                    Button {
+                        previews.workspace(chat, path: path) { attach(path) }
+                    } label: {
+                        Label(path, systemImage: "doc").lineLimit(2).truncationMode(.middle)
+                    }.buttonStyle(.plain)
                 }
             }
         }
@@ -134,7 +169,7 @@ struct ChatTools: View {
     }
 
     private func attach(_ path: String) {
-        chat.draft += (chat.draft.isEmpty ? "" : " ") + "@" + path + " "
+        chat.addFile(path)
         dismiss()
     }
 
@@ -316,11 +351,19 @@ struct ChatTools: View {
         TextField("交接说明", text: $text, axis: .vertical)
         Toggle("包含会话上下文", isOn: $context)
         Button("交接并打开新会话") {
+            let channel = chat.link
+            let epoch = chat.generation
+            let tool = target
             chat.perform {
-                let reply = try await chat.link.call("handover_session", [
-                    "source_session_id": chat.entry.sessionID, "target_tool": target,
+                let reply = try await channel.call("handover_session", [
+                    "source_session_id": chat.entry.sessionID, "target_tool": tool,
                     "cwd": chat.entry.cwd, "handover_note": text, "include_context": context], "handover_session_resp")
-                try space.activate(reply.object("target_session"))
+                guard space.link === channel, space.chat === chat, chat.generation == epoch else { return }
+                let receipt = try HandoverReceipt(reply)
+                let destination = RemoteEntry(reply.object("target_session"))
+                guard destination.tool == tool, !destination.terminal else { throw LinkError.invalid }
+                try space.activate(destination)
+                space.chat?.handover = receipt
             }
         }.disabled(chat.busy || target.isEmpty)
     }
@@ -339,8 +382,12 @@ struct ChatTools: View {
 
     @ViewBuilder private var aside: some View {
         ForEach(chat.aside.indices, id: \.self) { i in
-            Text(chat.aside[i]["text"] ?? "").textSelection(.enabled)
-                .foregroundStyle(chat.aside[i]["role"] == "user" ? Color.secondary : Color.primary)
+            if chat.aside[i]["role"] == "assistant" {
+                ReplyProse(source: chat.aside[i]["text"] ?? "")
+                    .workspaceLinks(chat) { path in previews.workspace(chat, path: path) { attach(path) } }
+            } else {
+                Text(chat.aside[i]["text"] ?? "").textSelection(.enabled).foregroundStyle(.secondary)
+            }
         }
         TextField("单独追问", text: $text, axis: .vertical)
         Button("提问") {

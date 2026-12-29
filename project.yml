@@ -4,6 +4,9 @@ options:
   deploymentTarget:
     iOS: "26.0"
 packages:
+  mlx-swift:
+    url: https://github.com/ml-explore/mlx-swift.git
+    exactVersion: "0.33.1"
   BotMotion:
     path: Packages/BotMotion
   SwiftTerm:
@@ -26,28 +29,35 @@ targets:
       path: Generated/App-Info.plist
       properties:
         CFBundleDisplayName: Docklet
+        CFBundleURLTypes:
+          - CFBundleURLName: io.github.ddgrcf.docklet
+            CFBundleURLSchemes: [docklet]
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+          UISceneConfigurations: {}
         NSSupportsLiveActivities: true
         NSMotionUsageDescription: "根据设备倾斜调整伙伴的视线与重心。部分机型可能不支持此功能。"
         NSLocalNetworkUsageDescription: "与已配对的工作站直接传输共享画面和获准的键鼠输入。"
     dependencies:
       - package: BotMotion
+      - package: mlx-swift
+        product: MLX
       - package: SwiftTerm
       - package: WebRTC
       - target: SidekickActivity
         embed: true
     settings:
       base:
-        SWIFT_OBJC_BRIDGING_HEADER: Features/Desktop/DesktopPeer.h
+        SWIFT_OBJC_BRIDGING_HEADER: App/Bridge.h
         PRODUCT_BUNDLE_IDENTIFIER: io.github.ddgrcf.sidekick
         SWIFT_INCLUDE_PATHS: "$(SRCROOT)/Generated"
         LIBRARY_SEARCH_PATHS: "$(SRCROOT)/Generated"
-        OTHER_LDFLAGS: "$(inherited) -lsidekick_wire -lsqlite3 -lc++ -framework Accelerate"
+        OTHER_LDFLAGS: "$(inherited) -lsidekick_wire -lsqlite3 -lz -lc++ -framework Accelerate"
         INFOPLIST_KEY_NSCameraUsageDescription: "扫描工作站提供的配对二维码。"
         MARKETING_VERSION: "0.19.0"
         CURRENT_PROJECT_VERSION: "26"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
-        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
   SidekickActivity:
     type: app-extension

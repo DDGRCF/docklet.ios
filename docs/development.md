@@ -99,7 +99,7 @@ SessionEntryRow 使用工作站提供的标题和回复预览。没有回复时�
 
 ## 模型档位
 
-SessionOptions 负责模型过滤、匹配顺序和当前模型的档位。ReasoningScale 负责顺序、落点、颜色位置和读屏值。ReasoningControl 处理手势与档位按钮，ReasoningTrack 绘制轨道和滑块。拖动预览留在视图内，ChatTools 调用 RemoteChat.changeConfiguration 核对会话和目标值。缺少上下文占用时在 700、1500、1500 毫秒间隔后最多补读三次，断开或再次切换即取消。测试同时检查模型专属档位、切换后的回退、点击标签和拖动后工作站回传的值。
+SessionOptions 负责模型过滤、匹配顺序和当前模型的档位。ReasoningScale 负责顺序、落点、颜色位置和读屏值。ReasoningControl 处理手势与档位按钮，ReasoningTrack 绘制轨道和滑块。拖动预览留在视图内，ChatTools 调用 RemoteChat.changeConfiguration 核对会话和目标值。缺少上下文占用时在 700、1500、1500 毫秒间隔后最多补读三次，断开或再次切换即取消。测试同时检查模型专属档位、切换后工作站提供的可选档位、点击标签和拖动后工作站回传的值。
 
 ## 附件和下载记录
 
@@ -120,7 +120,7 @@ Shared/SessionSignal.swift 在主程序和 SidekickActivity 中共用，Widget �
 ## 提交前验证
 
 1. 界面变更覆盖 iPhone 和 iPad，检查紧凑宽度、分屏、动态字体与深浅色。测试使用稳定的 accessibilityIdentifier，不依赖翻译文本或固定睡眠。
-2. 状态变化用 Swift 命令行测试配合可控的服务替身验证成功、取消、失败和重试。存储变更验证迁移、事务回滚与账号隔离。Rust 模块建立后运行 cargo fmt --check、cargo clippy 和 cargo test。
+2. 状态变化用 Swift 命令行测试配合可控的服务替身验证成功、取消、失败和重试。存储变更验证当前格式、无效数据拒绝、事务回滚与账号隔离。Rust 模块建立后运行 cargo fmt --check、cargo clippy 和 cargo test。
 3. 构建入口和实际可用命令见 [README](../README.md)。模拟器、未签名 IPA、真机自签分别记录结果。行为或结构变化同步更新本文、相关设计文档与 CHANGELOG。
 
 ## 终端验证

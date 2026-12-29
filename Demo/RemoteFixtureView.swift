@@ -54,7 +54,8 @@ struct RemoteFixtureView: View {
     }()
     private let testQueue = ProcessInfo.processInfo.arguments.contains("-test-queue")
     private var desktopEntry: Fields {
-        ["id": "desktop:test", "tool": "pi", "backend": 1, "title": "Desktop sample", "cwd": "/workspace/example"]
+        ["id": "desktop:test", "tool": "pi", "backend": 1, "title": "Desktop sample", "cwd": "/workspace/example",
+         "live": true, "conversation": ["id": "thread", "provider": "pi"]]
     }
 
     private var model = "standard"
@@ -82,11 +83,17 @@ struct RemoteFixtureView: View {
         case "stop_session" where body.string("session_id") == "desktop:test":
             attached = false
             return [:]
-        case "list_sessions":
+        case "start_session" where body["attach_existing"] != nil,
+             "list_sessions":
             let session: Fields = ["id": "fixture", "tool": "Codex", "cwd": "/workspace/Docklet",
                 "title": NSLocalizedString("侧栏在窄屏下的行为", comment: ""), "backend": 3, "activity": 3,
                 "last_reply_preview": NSLocalizedString("保留选中的会话，窗口变窄时优先显示正文。", comment: ""),
-                "conversation": ["id": "thread"]]
+                "live": true, "conversation": ["id": "thread", "provider": "Codex"]]
+            if kind == "start_session" {
+                guard body.string("tool") == "Codex", body.string("cwd") == "/workspace/Docklet",
+                      body.string("resume_conversation_id") == "thread" else { throw AttachError.notFound }
+                return ["session": session]
+            }
             if ProcessInfo.processInfo.arguments.contains("-test-terminal") {
                 let term: Fields = ["id": "term", "tool": "shell", "backend": 1, "cwd": "/workspace/Docklet"]
                 return ["sessions": [term, session]]
@@ -118,7 +125,7 @@ struct RemoteFixtureView: View {
             return [:]
         case "pty_resize", "pty_write": return [:]
         case "subscribe" where testQueue:
-            dispatch(["session_id": "fixture", "event_seq": "1", "draft": ["active": true, "revision": "1"] as Fields])
+            dispatch(["session_id": "fixture", "event_seq": "1", "draft": ["active": true, "turn_id": "queue", "revision": "1"] as Fields])
             return [:]
         case "input" where testQueue:
             let expected = ["101": "steer", "202": "queue"]
@@ -129,10 +136,19 @@ struct RemoteFixtureView: View {
         case "subscribe":
             let request: Fields = ["kind": 1, "request_id": "req", "title": NSLocalizedString("运行测试需要确认", comment: ""),
                 "detail": NSLocalizedString("在 Docklet 工作区执行本地测试。", comment: ""), "approval_options": [
-                    ["id": "once", "label": NSLocalizedString("仅允许这次", comment: ""), "preview": "scripts/test-chat"],
-                    ["id": "deny", "label": NSLocalizedString("拒绝", comment: "")]]]
+                    ["id": "accept", "label": NSLocalizedString("仅允许这次", comment: ""), "preview": "scripts/test-chat"],
+                    ["id": "decline", "label": NSLocalizedString("拒绝", comment: "")]]]
             dispatch(["session_id": "fixture", "event_seq": "1", "runtime_request": request])
             return [:]
+        case "read_file":
+            guard body.string("rel_path") == "Conversation.swift" else { throw LinkError.invalid }
+            let text = Data("if selection != nil { column = .detail }".utf8)
+            let revision = "fixture-file-v1"
+            if body.string("if_revision") == revision {
+                return ["not_modified": true, "revision": revision, "total_size": String(text.count)]
+            }
+            return ["revision": revision, "total_size": String(text.count), "next_offset": String(text.count),
+                    "data": text.base64EncodedString(), "eof": true]
         case "get_media":
             guard body.string("media_id") == "layout" else { throw LinkError.invalid }
             let offset = body.number("offset")
@@ -141,20 +157,22 @@ struct RemoteFixtureView: View {
                     "data": illustration[offset..<end].base64EncodedString(), "mime_type": "image/png",
                     "eof": end == illustration.count, "sha256_plain": Data(SHA256.hash(data: illustration)).base64EncodedString()]
         case "get_messages":
-            if body.string("conversation_id") != "thread" {
+            let conversation = body.string("conversation_id")
+            guard !conversation.isEmpty else { throw LinkError.invalid }
+            if conversation != "thread" {
                 let request = body.string("conversation_id") == "sub" ? NSLocalizedString("检查焦点顺序", comment: "") : NSLocalizedString("检查窄屏返回手势", comment: "")
                 let rows: [Fields] = [
-                    ["seq": "1", "role": 1, "id": "request", "parts": [["text": ["text": request]]]],
-                    ["seq": "2", "role": 2, "id": "answer", "parts": [["text": ["text": NSLocalizedString("已记录键盘导航路径。", comment: "")]]]]
+                    ["conversation_id": conversation, "seq": "1", "role": 1, "id": "request", "parts": [["text": ["text": request]]]],
+                    ["conversation_id": conversation, "seq": "2", "role": 2, "id": "answer", "parts": [["text": ["text": NSLocalizedString("已记录键盘导航路径。", comment: "")]]]]
                 ]
                 return ["messages": rows]
             }
             let picture: Fields = ["media_id": "layout", "filename": NSLocalizedString("窗口布局.png", comment: ""), "kind": 1,
                                    "size_bytes": String(illustration.count), "mime_type": "image/png"]
             let rows: [Fields] = [
-                ["seq": "1", "role": 1, "id": "q", "parts": [
+                ["conversation_id": conversation, "seq": "1", "role": 1, "id": "q", "parts": [
                     ["text": ["text": NSLocalizedString("iPad 分屏后，怎么让正在读的对话留在前台？", comment: "")]]]],
-                ["seq": "2", "role": 2, "id": "a", "parts": [
+                ["conversation_id": conversation, "seq": "2", "role": 2, "id": "a", "parts": [
                     ["text": ["text": NSLocalizedString("保留选中的会话，窗口变窄时优先显示正文。返回列表后，再把焦点交还给侧栏。", comment: "")]],
                     ["text": ["text": "~~~swift\nif selection != nil {\n    column = .detail\n}\n~~~"]],
                     ["media": picture],
@@ -171,7 +189,7 @@ struct RemoteFixtureView: View {
             if let next = body["thinking_level"] as? String { level = next }
             return config
         case "respond_runtime_request":
-            guard body.object("approval").string("decision") == "deny" else { throw LinkError.invalid }
+            guard body.object("approval").string("decision") == "decline" else { throw LinkError.invalid }
             return [:]
         case "unsubscribe": return [:]
         default: throw LinkError.invalid

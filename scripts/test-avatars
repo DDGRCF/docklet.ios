@@ -7,3 +7,6 @@ path=$(swift build --package-path Packages/BotMotion --show-bin-path)
 swiftc -swift-version 6 -parse-as-library -I "$path/Modules" "$path"/BotMotion.build/*.swift.o \
     Features/Remote/AgentIdentities.swift Tests/AvatarContract.swift -o build/avatar-contract
 build/avatar-contract
+swiftc -swift-version 6 -parse-as-library -I "$path/Modules" "$path"/BotMotion.build/*.swift.o \
+    Features/Companion/D3Scene.swift Tests/D3SceneContract.swift -o build/d3-scene-contract
+build/d3-scene-contract

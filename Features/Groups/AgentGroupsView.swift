@@ -23,6 +23,7 @@ func groupStageName(_ value: String) -> String {
 struct AgentGroupsView: View {
     let space: GroupHost
     @State private var client = GroupClient()
+    @State private var drafts = GroupDrafts()
     @State private var avatars: AgentIdentities
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
@@ -36,7 +37,7 @@ struct AgentGroupsView: View {
     private var faces: GroupFaces { GroupFaces(station: space.avatars, group: avatars) }
     private var paused: Bool { editing != nil || phase != .active || space.linkedChat || client.busy }
     private func edit(_ mode: GroupEditing) {
-        guard !client.busy, (client.room?.run ?? "").isEmpty else { return }
+        guard !client.busy, mode == .roles || (client.room?.run ?? "").isEmpty else { return }
         client.failed = false
         editing = mode
     }
@@ -56,7 +57,7 @@ struct AgentGroupsView: View {
                 if !client.loaded {
                     ProgressView()
                 } else if let room = client.room {
-                    GroupChat(room: room, faces: faces, client: client, space: space,
+                    GroupChat(room: room, faces: faces, client: client, draft: drafts.forRoom(room.id), space: space,
                               configure: { edit(.member($0)) }, editing: editing != nil).id(room.id)
                 } else if client.rooms.isEmpty {
                     ContentUnavailableView {
@@ -86,14 +87,17 @@ struct AgentGroupsView: View {
                     }.disabled(client.busy)
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
-                    if client.loaded && !client.busy && (client.room?.run ?? "").isEmpty {
-                        if client.room == nil {
+                    if client.loaded {
+                        if client.room == nil && !client.rooms.isEmpty {
                             Button("新建群聊", systemImage: "plus") { edit(.manage) }
-                        } else {
-                            if client.profilesSupported {
-                                Button("从已有会话邀请", systemImage: "person.badge.plus") { edit(.invite) }
-                            }
+                        } else if let room = client.room {
+                            Button("分工", systemImage: "person.text.rectangle") { edit(.roles) }
+                                .accessibilityIdentifier("groupRoles")
+                                .disabled(client.busy)
+                            Button("从已有会话邀请", systemImage: "person.badge.plus") { edit(.invite) }
+                                .disabled(client.busy || !room.run.isEmpty)
                             Button("管理群聊", systemImage: "slider.horizontal.3") { edit(.manage) }
+                                .disabled(client.busy || !room.run.isEmpty)
                         }
                     }
                 }
@@ -101,13 +105,19 @@ struct AgentGroupsView: View {
         }
         .interactiveDismissDisabled(client.busy)
         .sheet(item: $editing) { mode in
-            GroupEditor(client: client, faces: faces, space: space, mode: mode)
+            if mode == .roles, let room = client.room {
+                GroupRolesEditor(client: client, room: room, faces: faces, space: space)
+                    .presentationDetents([.medium, .large])
+            } else {
+                GroupEditor(client: client, faces: faces, space: space, mode: mode)
+            }
         }
         .task(id: (client.room?.id ?? "") + String(paused)) {
             guard !paused else { return }
             while !Task.isCancelled {
                 let before = client.room
                 await client.refresh(space.link) { deleted in
+                    drafts.remove(deleted.id)
                     for tool in deleted.members { avatars.clear(deleted.avatarKey(tool)) }
                 }
                 guard !Task.isCancelled else { return }
@@ -120,6 +130,7 @@ struct AgentGroupsView: View {
                         }
                         faces.sync(room, space: space)
                     } else {
+                        drafts.retain(Set(client.rooms.map(\.id)))
                         for room in client.rooms { faces.sync(room, space: space) }
                     }
                 }

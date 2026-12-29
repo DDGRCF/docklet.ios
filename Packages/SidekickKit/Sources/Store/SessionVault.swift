@@ -4,7 +4,7 @@ import Security
 struct SessionVault {
     private var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "io.github.ddgrcf.sidekick.relay",
+         kSecAttrService as String: "io.github.ddgrcf.docklet.relay",
          kSecAttrAccount as String: "active-device"]
     }
 
@@ -16,7 +16,8 @@ struct SessionVault {
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = result as? Data,
               let session = try? JSONDecoder().decode(DeviceSession.self, from: data),
-              session.tokens.valid, session.tokens.device_id?.isEmpty == false, session.privateKey.count == 32
+              session.tokens.valid, session.tokens.user_id?.isEmpty == false, session.tokens.device_id?.isEmpty == false,
+              session.privateKey.count == 32, session.pins.allSatisfy({ !$0.key.isEmpty && $0.value.count == 32 })
         else { throw RelayFailure.storage }
         return session
     }

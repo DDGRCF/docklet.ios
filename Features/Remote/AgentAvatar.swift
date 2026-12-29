@@ -50,30 +50,38 @@ enum PixelImageRenderer {
     }
 }
 
-/// 驱动单个会话头像实时互动：盯打字位置、大删惊讶、输入 @ 亮灯泡、点击 Q 弹粒子与三连戳晕眩、发送纸飞机、流式速率与入场转身。
+private struct AvatarInteraction {
+    var lookX: Float = 0
+    var typingEnergy: Float = 0
+    var surprised = false
+    var triggerIdea = false
+    var tapProgress: Float = 0
+    var dizzy = false
+    var sendProgress: Float = 0
+    var streamRate: Float = 0
+    var sleepy = false
+}
+
+/// 同一会话的头像与镜像共享交互时钟。
 @MainActor @Observable
 final class AgentAvatarController {
-    private static let burstPool = ["heart", "star", "note", "spark"]
-
+    let dialogue = D3Dialogue()
     var frame: AvatarFrame?
-    private var performanceUntil = 0.0
-    let dialogue = AvatarDialogue()
+    private var signatureStart: Double?
 
-    var performing: Bool { nowMs < performanceUntil }
+    var signatureFrame: Int? {
+        guard let signatureStart else { return nil }
+        let progress = (nowMs - signatureStart) / 1500
+        guard (0..<1).contains(progress) else { return nil }
+        return Int(progress * 16)
+    }
 
     func signature() {
         dialogue.interrupt()
-        performanceUntil = nowMs + 1500
-    }
-
-    func forgetDialogue() { dialogue.clear() }
-
-    func observe(messages: [ChatMessage], phase: String) {
-        dialogue.observe(messages: messages, phase: phase)
+        signatureStart = nowMs
     }
 
     private var lookX: Float = 0
-    private var lookY: Float = 0
     private var lastTypeMs: Double = 0
     private var lastDeleteMs: Double = 0
     private var lastIdeaMs: Double = 0
@@ -81,30 +89,26 @@ final class AgentAvatarController {
     private var streamRate: Float = 0
     private var tapStartMs: Double = 0
     private var tapTimes: [Double] = []
-    private var burstKind = "heart"
     private var dizzy = false
     private var sendStartMs: Double = 0
-    private var enterStartMs: Double = ProcessInfo.processInfo.systemUptime * 1000
-    private var prevLookX: Float = 0
-    private var earLag: Float = 0
 
     private var nowMs: Double { ProcessInfo.processInfo.systemUptime * 1000 }
 
     func onType(delta: Int, text: String, cursor: Int) {
+        if !text.isEmpty { dialogue.interrupt() }
         let now = nowMs
-        lastTypeMs = now
+        lastTypeMs = text.isEmpty ? 0 : now
         let ratio: Float = text.isEmpty ? 0.5 : min(1, max(0, Float(cursor) / Float(max(1, text.count))))
         lookX = (ratio - 0.5) * 2.0
-        lookY = -0.8
         if delta <= -3 { lastDeleteMs = now }
         if text.hasSuffix("@") || text.hasSuffix("/") { lastIdeaMs = now }
     }
 
-    func onSend(text: String = "", after: String? = nil) {
-        dialogue.sent(text: text, after: after)
+    func onSend() {
+        dialogue.interrupt()
         sendStartMs = nowMs
+        lastTypeMs = 0
         lookX = 0
-        lookY = 0
     }
 
     func onStreamChunk(chars: Int) {
@@ -123,33 +127,18 @@ final class AgentAvatarController {
         tapTimes.removeAll { now - $0 > 1100 }
         tapTimes.append(now)
         dizzy = tapTimes.count >= 3
-        if !dizzy {
-            burstKind = Self.burstPool[Int.random(in: 0..<Self.burstPool.count)]
-        }
+        signatureStart = nil
         tapStartMs = now
         return dizzy
     }
 
-    func hasActiveFx() -> Bool {
-        let now = nowMs
-        let tapDur: Double = dizzy ? 1200 : 780
-        return (tapStartMs > 0 && now - tapStartMs < tapDur) ||
-            (sendStartMs > 0 && now - sendStartMs < 860) ||
-            (now - enterStartMs < 640) ||
-            (now - lastTypeMs < 700)
-    }
-
-    func sample() -> StackInteraction {
+    fileprivate func sample() -> AvatarInteraction {
         let now = nowMs
         let typeAge = now - lastTypeMs
         let typingEnergy: Float = lastTypeMs == 0 ? 0 : max(0, 1 - Float(typeAge) / 900)
         if typeAge > 700 {
             lookX *= 0.88
-            lookY *= 0.88
         }
-        let targetLag = max(-1, min(1, (lookX - prevLookX) * 2.8))
-        earLag = earLag * 0.72 + targetLag * 0.28
-        prevLookX = lookX
 
         let tapDur: Double = dizzy ? 1200 : 780
         let tapAge = now - tapStartMs
@@ -166,25 +155,18 @@ final class AgentAvatarController {
         let streamAge = now - lastStreamMs
         if streamAge > 400 { streamRate *= 0.85 }
 
-        let enterAge = now - enterStartMs
-        let enterProgress: Float = enterAge < 640 ? max(0, min(1, Float(enterAge / 640))) : 1
-
         let hour = Calendar.current.component(.hour, from: Date())
         let sleepy = (0...4).contains(hour)
 
-        return StackInteraction(
+        return AvatarInteraction(
             lookX: lookX,
-            lookY: lookY,
             typingEnergy: typingEnergy,
             surprised: lastDeleteMs > 0 && now - lastDeleteMs < 520,
             triggerIdea: lastIdeaMs > 0 && now - lastIdeaMs < 1100,
             tapProgress: tapProgress,
-            burstKind: burstKind,
             dizzy: dizzy && tapProgress > 0,
             sendProgress: sendProgress,
             streamRate: streamRate,
-            earLag: earLag,
-            enterProgress: enterProgress,
             sleepy: sleepy
         )
     }
@@ -261,7 +243,7 @@ struct AgentAvatar: View {
         !reduced && scene == .active && phase != "still" && previewStage == nil && yawOverride == nil
     }
 
-    private var fallback: UIImage? {
+    private var stillImage: UIImage? {
         let slot = identity.portrait
         if let yawOverride, let image = CabinSprites.frame(slot, .orbit, Int((yawOverride * 8 / Float.pi).rounded())) {
             return UIImage(cgImage: image)
@@ -279,7 +261,7 @@ struct AgentAvatar: View {
     var body: some View {
         let frame = displayed
         ZStack(alignment: .topTrailing) {
-            if let image = frame?.image ?? fallback {
+            if let image = frame?.image ?? stillImage {
                 Image(uiImage: image).resizable().interpolation(.high)
                     .rotationEffect(.radians(frame?.tilt ?? 0))
                     .offset(x: CGFloat(frame?.x ?? 0) * min(6, size * 0.1), y: CGFloat(frame?.y ?? 0) * min(4, size * 0.09))
@@ -301,13 +283,6 @@ struct AgentAvatar: View {
             }
         }
         .accessibilityHidden(true)
-        .task(id: badge && controller != nil && live) {
-            guard badge, controller != nil, live, AvatarInstallation.shared.enabled else { return }
-            try? await AvatarEngineHost.shared.load()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
-            if badge && controller != nil { AvatarInstallation.shared.unload() }
-        }
         .task(id: "\(identity.portrait)/\(identity.growth.record)/\(phase)/\(live)/\(mirror)") {
             guard !mirror else { return }
             guard live else { current = nil; controller?.frame = nil; return }
@@ -332,14 +307,16 @@ struct AgentAvatar: View {
         let slot = identity.portrait
         let seed = identity.growth.seed
         let elapsed = ProcessInfo.processInfo.systemUptime + Double(UInt32(bitPattern: seed) % 5000) / 1000
-        let interaction = controller?.sample() ?? StackInteraction()
+        let interaction = controller?.sample() ?? AvatarInteraction()
         let speed = 1.0 + Double(interaction.streamRate) * 0.35
         var action = phase
+        var gaze = (x: 0.0, y: 0.0)
         var step = Int((elapsed / 0.078) + (speed - 1) * elapsed.truncatingRemainder(dividingBy: 1.25) / 0.078)
         var mark = CabinSprites.symbol(phase)
         let allowsTouch = !["approval", "question", "failed", "dispatch", "stopped", "summarizing"].contains(phase)
-        if allowsTouch && controller?.performing == true {
-            action = CabinSprites.signature(slot)
+        if allowsTouch, let frame = controller?.signatureFrame {
+            action = "signature"
+            step = frame
             mark = CabinSprites.signatureMark(slot)
         } else if allowsTouch && interaction.tapProgress > 0 {
             action = interaction.dizzy ? "spin" : "shy"
@@ -348,9 +325,11 @@ struct AgentAvatar: View {
         } else if allowsTouch && interaction.sendProgress > 0 {
             action = "wave"
             mark = "paperplane.circle.fill"
-        } else if allowsTouch, interaction.typingEnergy <= 0, let intention = controller?.dialogue.action {
-            action = intention
-            mark = CabinSprites.symbol(intention)
+        } else if allowsTouch, interaction.typingEnergy == 0, let model = controller?.dialogue.frame {
+            action = model.reaction.action
+            step = model.step
+            gaze = (model.reaction.x, model.reaction.y)
+            mark = CabinSprites.symbol(action) ?? mark
         } else if phase == "idle" {
             if interaction.typingEnergy > 0 {
                 action = interaction.lookX < 0 ? "peek" : "peek_right"
@@ -384,11 +363,8 @@ struct AgentAvatar: View {
         guard let image else { return nil }
         let sway = still ? 0.16 * sin(elapsed * 2.2) : 0
         let strength = 0.86 + Double(UInt32(bitPattern: seed) % 24) / 100
-        let reacting = controller?.dialogue.action == action
-        let focusX = reacting ? (controller?.dialogue.lookX ?? 0) : 0
-        let focusY = reacting ? (controller?.dialogue.lookY ?? 0) : 0
-        let x = max(-1, min(1, motion.x * strength + focusX))
-        let y = max(-1, min(1, motion.y + sway - motion.depth * 0.55 + focusY))
+        let x = max(-1, min(1, motion.x * strength + gaze.x))
+        let y = max(-1, min(1, motion.y + sway - motion.depth * 0.55 + gaze.y))
         return AvatarFrame(portrait: slot, seed: seed, image: UIImage(cgImage: image),
                            x: x, y: y, tilt: x * 0.14, mark: mark)
     }

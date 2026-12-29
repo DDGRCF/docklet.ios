@@ -5,13 +5,14 @@ struct RemoteWorkspaceView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     @Environment(\.horizontalSizeClass) private var width
+    @FocusState private var searching: Bool
     @State private var query = ""
     @State private var selectedGroup: HistoryGroup?
     @State private var creating = false
     @State private var showingAgentGroups = false
     @State private var column: NavigationSplitViewColumn = .sidebar
-    @AppStorage("remote.stars") private var stars = DemoSessionIDs()
-    @AppStorage("remote.archive") private var archive = DemoSessionIDs()
+    @AppStorage(SessionIDs.Key.remotePinned.rawValue) private var stars = SessionIDs()
+    @AppStorage(SessionIDs.Key.remoteArchived.rawValue) private var archive = SessionIDs()
 
     private struct Rows {
         var pinned: [HistoryGroup] = []
@@ -62,24 +63,14 @@ struct RemoteWorkspaceView: View {
     }
 
     private var scopePicker: some View {
-        HStack(spacing: 20) {
-            ForEach(0..<3, id: \.self) { index in
-                Button {
-                    space.scope = index
-                } label: {
-                    VStack(spacing: 8) {
-                        Text([NSLocalizedString("进行中", comment: ""), NSLocalizedString("历史", comment: ""), NSLocalizedString("归档", comment: "")][index])
-                            .font(.subheadline.weight(space.scope == index ? .semibold : .regular))
-                            .foregroundStyle(space.scope == index ? Color.primary : Color.secondary)
-                        Capsule().fill(space.scope == index ? SidekickStyle.accent : .clear)
-                            .frame(width: 20, height: 3)
-                    }.frame(minHeight: 44).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("sessionScope-\(index)")
-                .accessibilityAddTraits(space.scope == index ? .isSelected : [])
+        HStack(spacing: 10) {
+            Picker("会话", selection: $space.scope) {
+                Text("进行中").tag(0)
+                Text("历史").tag(1)
+                Text("归档").tag(2)
             }
-            Spacer(minLength: 0)
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("sessionScope")
             if space.busy { ProgressView().controlSize(.small) }
             else {
                 Image(systemName: space.link == nil ? "wifi.slash" : "lock.fill")
@@ -132,12 +123,11 @@ struct RemoteWorkspaceView: View {
                 Button("加载更早的历史") { Task { await space.refresh(more: true) } }
             }
         }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        .background(SidekickStyle.sidebar)
+        .listStyle(.sidebar)
         .navigationTitle(space.station.name)
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $query, prompt: NSLocalizedString("搜索已加载的会话", comment: ""))
+        .searchFocused($searching)
         .refreshable { await space.refresh() }
         .task(id: space.scope) { await space.refresh() }
         .task(id: phase == .active && !showingAgentGroups && !creating && space.scope == 0 && space.link != nil) {
@@ -154,14 +144,16 @@ struct RemoteWorkspaceView: View {
     private var sidebar: some View {
         sessionList
             .toolbar {
+                ToolbarItem(placement: .secondaryAction) {
+                    Button("搜索已加载的会话", systemImage: "magnifyingglass") { searching = true }
+                        .keyboardShortcut("k", modifiers: .command)
+                }
                 ToolbarItem(placement: .cancellationAction) {
                     Button("断开工作站", systemImage: "xmark") { dismiss() }
                 }
-                if space.capabilities.contains("agent_group_v1") {
-                    ToolbarItem(placement: .primaryAction) {
-                        Button("Agent 群聊", systemImage: "person.3") { showingAgentGroups = true }
-                            .disabled(space.link == nil)
-                    }
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Agent 群聊", systemImage: "person.3") { showingAgentGroups = true }
+                        .disabled(space.link == nil)
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button("新建会话", systemImage: "square.and.pencil") { creating = true }
@@ -186,6 +178,14 @@ struct RemoteWorkspaceView: View {
                     ConversationView(remote: chat, space: space)
                         .id(ObjectIdentifier(chat))
                         .task { await chat.load(chat.link) }
+                        .frame(maxWidth: chat.sharedPTY != nil && width == .compact ? 0 : .infinity)
+                        .clipped()
+                        .allowsHitTesting(chat.sharedPTY == nil || width != .compact)
+                        .opacity(chat.sharedPTY != nil && width == .compact ? 0 : 1)
+                        .accessibilityHidden(chat.sharedPTY != nil && width == .compact)
+                    if let shared = chat.sharedPTY {
+                        TerminalPane(chat: chat, space: space, pipe: shared, side: true, collapsed: false)
+                    }
                 }
                 let collapsed = width == .compact && space.sideTerminal != nil
                 if space.sideTerminal != nil && !collapsed { Divider() }
@@ -209,6 +209,7 @@ struct RemoteWorkspaceView: View {
         } detail: {
             selectedSession
         }
+        .navigationSplitViewStyle(.balanced)
         .task(id: phase == .active ? space.disconnectRevision : -1) {
             guard phase == .active, space.link == nil else { return }
             for delay in [1, 3, 8] {
@@ -297,8 +298,8 @@ private struct WorkspaceEntry: View {
     let source: String?
     let activity: Int
     let relatedCount: Int
-    @Binding var stars: DemoSessionIDs
-    @Binding var archive: DemoSessionIDs
+    @Binding var stars: SessionIDs
+    @Binding var archive: SessionIDs
     let open: () -> Void
     let openRelated: () -> Void
     let moved: () -> Void

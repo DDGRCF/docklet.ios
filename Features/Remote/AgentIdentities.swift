@@ -10,21 +10,9 @@ struct AgentIdentity: Equatable, Sendable {
     var growth: AvatarGrowth
     var friends: [String: Int] = [:]
 
-    static func decisionMember(tool: String, identity: AgentIdentity?, state: String) -> AvatarDecisionMember {
-        let name = tool.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let agent = switch name {
-        case "antigravity": "agy"
-        case "claude-code": "claude"
-        default: name
-        }
-        let character = CabinCatalog.name(identity?.portrait ?? PixelStack.defaultSlot(for: agent))
-        let growth = identity?.growth ?? AvatarGrowth(seed: AvatarKey.seed(character))
-        return AvatarDecisionMember(agent: agent, character: character, personality: growth.personality, state: state)
-    }
-
     init(tool: String, portrait: Int? = nil, name: String = "", bio: String = "", growth: AvatarGrowth? = nil) {
         self.tool = tool
-        self.portrait = portrait.flatMap(CabinCatalog.restored) ?? PixelStack.defaultSlot(for: tool)
+        self.portrait = portrait.flatMap { CabinCatalog.valid($0) ? $0 : nil } ?? CabinCatalog.defaultSlot(for: tool)
         self.name = name.isEmpty ? tool : name
         self.bio = bio
         self.growth = growth ?? AvatarGrowth(seed: Int32.random(in: .min ... .max))
@@ -34,7 +22,7 @@ struct AgentIdentity: Equatable, Sendable {
 /// 普通会话与群内未绑定的成员分别存储。所有实例共用失效通知，避免切换页面读到旧资料。
 @MainActor @Observable
 final class AgentIdentities {
-    nonisolated static let defaultsKey = "conversation-avatars"
+    nonisolated static let defaultsKey = "docklet.avatars.sessions"
     private static let updates = Revision()
     @Observable fileprivate final class Revision { var value = 0 }
     private typealias Records = [String: [String: Any]]
@@ -43,12 +31,9 @@ final class AgentIdentities {
     let stationId: String
 
     init(stationId: String, defaults: UserDefaults = .standard, groupMembers: Bool = false) {
-        self.catalog = groupMembers ? "group-member-avatars" : Self.defaultsKey
+        self.catalog = groupMembers ? "docklet.avatars.groups" : Self.defaultsKey
         self.stationId = stationId
         self.defaults = defaults
-        if defaults.object(forKey: "avatar-start-day") == nil {
-            defaults.set(AvatarGrowth.day(), forKey: "avatar-start-day")
-        }
     }
 
     nonisolated static func key(tool: String, conversation: String, sid: String) -> String {
@@ -67,43 +52,36 @@ final class AgentIdentities {
         Self.updates.value &+= 1
     }
 
-    private func legacy(_ key: String, tool: String) -> String? {
-        let old = catalog == Self.defaultsKey ? AvatarKey.legacyKey(key, tool: tool) : key
-        return old.map { "\(stationId)/\($0)" }
-    }
-
-    private nonisolated static func read(_ row: [String: Any]?, tool: String, key: String, defaults: UserDefaults) -> AgentIdentity? {
-        guard let row, let raw = row["avatar"] as? Int, let portrait = CabinCatalog.restored(raw) else { return nil }
-        let born = row["born"] as? Int ?? defaults.object(forKey: "avatar-start-day") as? Int ?? AvatarGrowth.day()
-        let growth = AvatarGrowth(record: row["growth"] as? String, fallback: AvatarKey.seed(key),
-                                  days: AvatarGrowth.day() - max(-999_999, born))
-        var result = AgentIdentity(tool: tool, portrait: portrait, name: row["name"] as? String ?? tool,
-                                   bio: row["bio"] as? String ?? "", growth: growth)
-        result.friends = row["friends"] as? [String: Int] ?? [:]
+    private static func read(_ row: [String: Any]?) -> AgentIdentity? {
+        guard let row, let portrait = row["avatar"] as? Int, CabinCatalog.valid(portrait),
+              let tool = row["tool"] as? String, !tool.isEmpty,
+              let name = row["name"] as? String, !name.isEmpty,
+              let bio = row["bio"] as? String, let friends = row["friends"] as? [String: Int],
+              let born = row["born"] as? Int, let record = row["growth"] as? String,
+              let growth = AvatarGrowth(record: record, days: AvatarGrowth.day() - max(-999_999, born)) else { return nil }
+        var result = AgentIdentity(tool: tool, portrait: portrait, name: name, bio: bio, growth: growth)
+        result.friends = friends
         return result
     }
 
     func getOrNull(_ sessionKey: String, tool: String) -> AgentIdentity? {
-        guard !sessionKey.isEmpty, !stationId.isEmpty else { return nil }
-        let table = records()
-        let row = table[prefix + sessionKey] ?? legacy(sessionKey, tool: tool).flatMap { table[$0] }
-        return Self.read(row, tool: tool, key: prefix + sessionKey, defaults: defaults)
-    }
-
-    func draftOrDefault(_ sessionKey: String, tool: String) -> AgentIdentity {
-        getOrNull(sessionKey, tool: tool) ?? AgentIdentity(tool: tool, name: catalog == Self.defaultsKey ? tool : tool.capitalized)
+        guard !sessionKey.isEmpty, !stationId.isEmpty, let item = Self.read(records()[prefix + sessionKey]),
+              item.tool.lowercased() == tool.lowercased() else { return nil }
+        return item
     }
 
     func save(_ sessionKey: String, _ item: AgentIdentity) {
         guard !stationId.isEmpty, !sessionKey.isEmpty, CabinCatalog.valid(item.portrait) else { return }
         var rows = records()
         let key = prefix + sessionKey
-        let old = legacy(sessionKey, tool: item.tool).flatMap { rows.removeValue(forKey: $0) }
-        var row = rows[key] ?? old ?? [:]
-        let name = String(item.name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(24))
-        if row["born"] == nil {
-            row["born"] = row.isEmpty ? AvatarGrowth.day() - item.growth.ageDays : defaults.integer(forKey: "avatar-start-day")
+        var row: [String: Any] = [:]
+        if let existing = rows[key], Self.read(existing) != nil {
+            row["born"] = existing["born"]
+            row["instance"] = existing["instance"]
+        } else {
+            row["born"] = AvatarGrowth.day() - item.growth.ageDays
         }
+        let name = String(item.name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(24))
         row["avatar"] = item.portrait
         row["tool"] = item.tool
         row["name"] = name.isEmpty ? item.tool : name
@@ -118,11 +96,6 @@ final class AgentIdentities {
         guard !sessionKey.isEmpty else { return }
         var rows = records()
         rows.removeValue(forKey: prefix + sessionKey)
-        if catalog != Self.defaultsKey {
-            rows.removeValue(forKey: "\(stationId)/\(sessionKey)")
-        } else if let old = sessionKey.range(of: ":conv:") {
-            rows.removeValue(forKey: "\(stationId)/\(sessionKey[old.upperBound...])")
-        }
         for key in rows.keys.filter({ $0.hasPrefix(prefix) }) {
             guard var friends = rows[key]?["friends"] as? [String: Int], friends.removeValue(forKey: sessionKey) != nil else { continue }
             rows[key]?["friends"] = friends
@@ -140,7 +113,7 @@ final class AgentIdentities {
         let table = defaults.dictionary(forKey: Self.defaultsKey) as? Records ?? [:]
         return table.compactMap { key, row -> (String, AgentIdentity)? in
             guard key.hasPrefix(prefix + "avatar2:"), key != prefix + sessionKey,
-                  let person = Self.read(row, tool: row["tool"] as? String ?? "", key: key, defaults: defaults) else { return nil }
+                  let person = Self.read(row) else { return nil }
             return (String(key.dropFirst(prefix.count)), person)
         }.sorted { $0.1.name < $1.1.name }
     }
@@ -158,7 +131,7 @@ final class AgentIdentities {
         guard !sid.isEmpty, !instance.isEmpty else { return }
         var rows = records()
         let key = prefix + Self.key(tool: tool, conversation: "", sid: sid)
-        guard rows[key] != nil else { return }
+        guard Self.read(rows[key]) != nil else { return }
         rows[key]?["instance"] = instance
         write(rows)
     }
@@ -169,33 +142,17 @@ final class AgentIdentities {
         guard !id.isEmpty, id != pending else { return }
         var rows = records()
         let key = prefix + id
-        var changed = false
-        if let oldKey = legacy(id, tool: tool), var old = rows.removeValue(forKey: oldKey) {
-            old["tool"] = tool
-            if rows[key] == nil { rows[key] = old }
-            changed = true
-        }
-        if !pending.isEmpty, var item = rows[prefix + pending],
+        if !pending.isEmpty, var item = rows[prefix + pending], Self.read(item) != nil,
            observed || (!instance.isEmpty && item["instance"] as? String == instance) {
             rows.removeValue(forKey: prefix + pending)
             item.removeValue(forKey: "instance")
-            if rows[key] == nil { rows[key] = item }
+            if Self.read(rows[key]) == nil { rows[key] = item }
             for other in rows.keys.filter({ $0.hasPrefix(prefix) }) {
                 guard var friends = rows[other]?["friends"] as? [String: Int], let visits = friends.removeValue(forKey: pending) else { continue }
                 friends[id] = max(friends[id] ?? 0, visits)
                 rows[other]?["friends"] = friends
             }
-            changed = true
+            write(rows)
         }
-        if changed { write(rows) }
-    }
-
-    nonisolated static func lookup(stationId: String, convId: String, sid: String, tool: String,
-                                   defaults: UserDefaults = .standard) -> AgentIdentity? {
-        let id = key(tool: tool, conversation: convId, sid: sid)
-        guard !id.isEmpty, !stationId.isEmpty, let rows = defaults.dictionary(forKey: defaultsKey) as? Records else { return nil }
-        let key = "\(stationId.utf16.count):\(stationId):\(id)"
-        let row = rows[key] ?? AvatarKey.legacyKey(id, tool: tool).flatMap { rows["\(stationId)/\($0)"] }
-        return read(row, tool: tool, key: key, defaults: defaults)
     }
 }

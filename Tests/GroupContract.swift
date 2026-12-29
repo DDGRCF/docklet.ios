@@ -18,15 +18,15 @@ import Foundation
         case "list":
             return ["available": snapshot["members"] as Any, "groups": [snapshot]]
         case "get":
-            if body.number("revision") == snapshot.number("revision") { return ["attachments_supported": true] }
-            return extra.merging(["group": snapshot, "attachments_supported": true]) { _, value in value }
+            if body.number("revision") == snapshot.number("revision") { return extra }
+            return extra.merging(["group": snapshot]) { _, value in value }
         case "send":
             if let ids = body["attachment_ids"] as? [String] {
                 precondition(ids == ["agf-abc"] && body.string("text").isEmpty)
                 snapshot["posts"] = [["seq": "2", "kind": "question", "request_id": body.string("request_id"), "attachments": [
                     ["media_id": "agf-abc", "filename": "test.png"]
                 ]] as Fields]
-                return ["group": snapshot, "attachments_supported": true]
+                return ["group": snapshot]
             }
             throw LinkError.timeout
         case "delete":
@@ -45,11 +45,11 @@ import Foundation
         let client = GroupClient()
         await client.refresh(link)
         guard let room = client.rooms.first else { throw LinkError.invalid }
-        precondition(room.targets("a@codex.com", selected: []) == [])
-        precondition(room.targets("＠Pi，讨论下\n@CODEX", selected: ["pi"]) == ["codex", "pi"])
-        precondition(room.targets("@小王", selected: []) == nil)
-        precondition(room.targets("@Pi、@Codex", selected: []) == ["codex", "pi"])
-        precondition(room.targets("@other", selected: []) == nil)
+        precondition(room.targets("a@codex.com") == [])
+        precondition(room.targets("＠Pi，讨论下\n@CODEX") == ["codex", "pi"])
+        precondition(room.targets("@小王") == nil)
+        precondition(room.targets("@Pi、@Codex") == ["codex", "pi"])
+        precondition(room.targets("@other") == nil)
         var active = link.snapshot
         active["stage"] = "answer"
         active["run_id"] = "demo"
@@ -57,8 +57,11 @@ import Foundation
             ["request_id": "demo", "kind": "question", "mentions": ["codex", "pi"]] as Fields,
             ["request_id": "demo", "kind": "answer", "author": "pi"] as Fields
         ]
+        precondition(AgentRoom(fields: active).typing.isEmpty)
+        active["speakers"] = ["codex"]
         precondition(AgentRoom(fields: active).typing == ["codex"])
         active["stage"] = "review"
+        active["speakers"] = ["pi"]
         precondition(AgentRoom(fields: active).typing == ["pi"])
         precondition(room.avatarKey("pi") != room.avatarKey("codex"))
         client.select(room)
@@ -73,7 +76,6 @@ import Foundation
         await client.refresh(link)
         precondition(link.requests.map { $0.string("action") } == ["list", "get", "get", "send", "get"])
         precondition(client.room?.posts.first?.text == "public")
-        precondition(client.attachmentsSupported)
         let before = link.requests.count
         let command: Fields = ["action": "send", "group_id": room.id, "request_id": "test-request"]
         let failed = await client.submit(link, command) { _ in throw LinkError.offline }
@@ -119,9 +121,7 @@ import Foundation
         let profile = draft.profile("pi")
         precondition(profile.name == "小派" && profile.role == "设计" && profile.model.isEmpty)
         precondition(profile.matches(target) && !profile.automatic)
-        let old = draft.command(room: initial, request: "request", profilesSupported: false)
-        precondition(old["profiles"] == nil)
-        let current = draft.command(room: initial, request: "request", profilesSupported: true)
+        let current = draft.command(room: initial, request: "request")
         precondition(current.rows("profiles").last?.string("session_id") == target.id)
         precondition(current.rows("profiles").last?.string("conversation_id") == target.conversation)
         draft.profiles["pi"]?.bind(nil)
@@ -133,34 +133,62 @@ import Foundation
         client.select(initial)
         let names = ["pi": "小派", "codex": "Codex", "claude": "小派2"]
         let text = "邮箱 a@domain.dev 请@小派看看 @Pi@Codex"
-        precondition(initial.targets(text, selected: [], names: names) == ["codex", "pi"])
-        precondition(initial.targets("＠小派2检查", selected: [], names: names) == ["claude"])
-        precondition(initial.targets("@PiX", selected: [], names: names) == nil)
-        precondition(initial.targets("@新人", selected: [], names: names, allowUnknown: true) == [])
-        precondition(initial.targets("@新人", selected: ["removed"], names: names, allowUnknown: true) == nil)
-        precondition(initial.targets("@重复", selected: [], names: ["pi": "重复", "claude": "重复"]) == nil)
+        precondition(initial.targets(text, names: names) == ["codex", "pi"])
+        precondition(initial.targets("＠小派2检查", names: names) == ["claude"])
+        precondition(initial.targets("@PiX", names: names) == nil)
+        precondition(initial.targets("@新人", names: names) == nil)
+        precondition(initial.targets("先看@Pi.swift 和 @src/tests.swift @./LICENSE", names: names) == [])
+        precondition(initial.targets("先看 \u{60}@Pi\u{60} 再问 @Codex", names: names) == ["codex"])
+        let quote = GroupQuote(id: 5, author: "测试", text: "找 @Pi\n@Codex")
+        precondition(initial.targets(quote.quoting("请＠小派2确认"), names: names) == ["claude"])
+        precondition(initial.targets("@重复", names: ["pi": "重复", "claude": "重复"]) == nil)
         let typed = "前文 @小 后文"
         let cursor = typed.index(typed.startIndex, offsetBy: 5)
         guard let query = GroupMentions(names).query(in: typed, cursor: cursor) else { throw LinkError.invalid }
         precondition(typed[query] == "@小")
         precondition(GroupMentions(names).query(in: text, cursor: text.endIndex) == nil)
-        let oldCommand = client.sendCommand(initial, request: "q1", text: text, targets: ["pi"], discuss: true, names: names)
-        precondition(oldCommand?["work_sessions"] == nil && oldCommand?["allow_listeners"] == nil)
+        let fileText = "看看＠src"
+        let fileQuery = GroupMentions(names).query(in: fileText, cursor: fileText.endIndex)
+        precondition(fileQuery.map { fileText[$0] } == "＠src")
 
         link.snapshot["run_id"] = "run-100"
         link.snapshot["stage"] = "updating"
         link.snapshot["speakers"] = ["pi", "invalid"]
         link.snapshot["profiles"] = [profile.fields]
-        link.extra = ["profiles_supported": true, "auto_sessions_supported": true, "listeners_supported": true,
-                      "interjections_supported": true, "sessions": [row]]
+        var external = row
+        external["tool"] = "codex"
+        external["conversation_id"] = "other"
+        external["session_id"] = "external"
+        guard let reference = GroupSession(external) else { throw LinkError.invalid }
+        link.extra = ["sessions": [external, row]]
         let active = AgentRoom(fields: link.snapshot)
         precondition(active.typing == ["pi"])
-        precondition(client.sendCommand(active, request: "q2", text: text, targets: [], discuss: true, names: names) == nil)
+        guard let changed = active.rolesCommand(["pi": " 执行者 ", "codex": ""]) else { throw LinkError.invalid }
+        precondition(changed.string("action") == "roles" && changed.string("continue_run_id") == "run-100")
+        precondition(changed.string("group_id") == active.id && changed.number("revision") == active.revision)
+        precondition(changed["profiles"] == nil && changed["members"] == nil && changed["text"] == nil)
+        precondition(changed.rows("role_changes").count == 1)
+        precondition(changed.rows("role_changes").first?.string("previous_role") == "设计")
+        precondition(changed.rows("role_changes").first?.string("role") == "执行者")
+        precondition(active.rolesCommand(["pi": ""])?.rows("role_changes").first?.string("role") == "")
+        precondition(active.rolesCommand(["pi": "设计"]) == nil)
+        precondition(active.rolesCommand(["removed": "测试"]) == nil)
+        precondition(active.rolesCommand(["pi": String(repeating: "测", count: 171)]) == nil)
         await client.refresh(link)
+        precondition(active.externalSessions(client.sessions) == [reference])
+        precondition(active.fileSource(client.sessions) == target)
+        let referencing = client.sendCommand(active, request: "q2", text: "test", targets: [], discuss: true,
+                                             names: names, references: [reference])
+        precondition(referencing?["reference_session_ids"] as? [String] == ["external"])
+        precondition(referencing?.string("text") == "test" && referencing?["mentions"] as? [String] == [])
+        precondition(client.sendCommand(active, request: "q2", text: text, targets: [], discuss: true,
+                                        names: names, references: [target]) == nil)
+        precondition(client.sendCommand(active, request: "q2", text: text, targets: [], discuss: true,
+                                        names: names, references: [reference, reference]) == nil)
         guard let command = client.sendCommand(active, request: "q2", text: text, targets: ["pi"], discuss: true, names: names)
         else { throw LinkError.invalid }
         precondition(command.string("continue_run_id") == "run-100" && command.string("request_id") == "q2")
-        precondition(command.flag("work_sessions") && command.flag("allow_listeners") && !command.flag("brief"))
+        precondition(command.flag("allow_listeners") && !command.flag("brief"))
         precondition(command.rows("display_names").count == 2 && command.rows("display_names").last?.string("name") == "小派")
         let direct = client.sendCommand(active, request: "q3", text: text, targets: ["pi"], discuss: false, names: names)
         precondition(direct?.flag("brief") == true && direct?.flag("allow_listeners") == false)
@@ -171,6 +199,8 @@ import Foundation
         link.extra["sessions"] = [reused]
         let moved = try await client.resolve(link, tool: "pi")
         precondition(moved == nil)
+        precondition(client.sendCommand(active, request: "q2", text: text, targets: [], discuss: true,
+                                        names: names, references: [reference]) == nil)
         link.failure = 3
         let stale = await client.submit(link, command) { _ in ["agf-abc"] }
         precondition(!stale && !client.invalidateReceipts)
@@ -198,6 +228,16 @@ import Foundation
         precondition(prompt.review && prompt.replies.first?.author == "甲" && prompt.question.isEmpty)
         precondition(GroupTaskPrompt(text: update.replacingOccurrences(of: "codex", with: "pi")) == nil)
         precondition(GroupTaskPrompt(text: update.replacingOccurrences(of: #""seq":5"#, with: #""seq":4"#)) == nil)
+        let roles = "接续本轮群聊。用户调整了群内分工。NO_REPLY\n"
+        let roleFields = #""group_roles":{"pi":"执行者","codex":""}"#
+        let notice = roles + #"{"self":"pi","# + roleFields + "}"
+        let notification = GroupTaskPrompt(text: notice)
+        precondition(notification?.roles.count == 2 && notification?.summary.contains("执行者") == true)
+        precondition(notification?.publicReply("NO_REPLY") == "")
+        precondition(GroupTaskPrompt(text: notice.replacingOccurrences(of: "执行者", with: String(repeating: "a", count: 513))) == nil)
+        precondition(GroupTaskPrompt(text: notice.replacingOccurrences(of: "用户调整了群内分工。", with: "")) == nil)
+        let merged = roles + #"{"self":"pi","stage":"review","turn":"turn-0000001","topic":4,"public_history":[],"# + roleFields + "}"
+        precondition(GroupTaskPrompt(text: merged)?.roles.first?.text == "执行者")
         let pending = "接续本轮群聊。NO_REPLY\n" + #"{"self":"pi","stage":"review","turn":"turn-0000001","topic":4,"public_history":[],"awaiting_delivery":true}"#
         precondition(GroupTaskPrompt(text: pending)?.pending == true)
     }
@@ -218,7 +258,7 @@ import Foundation
         }
         let initial = snapshot([])
         let first = question(5, "first", "一起看看")
-        let posts = [first, answer(6, "第一版"), answer(7, "不投递", kind: "error"), answer(8, "NO_REPLY"),
+        let posts = [first, answer(6, "第一版"), answer(7, "不投递", kind: "error"), answer(8, "NO_REPLY_END"),
                      answer(9, "过期", topic: 3), answer(10, "未确认", request: "foreign"),
                      answer(11, "未知成员", author: "other"),
                      answer(12, "{\"group_self\":{}}\n公开部分", kind: "review")]
@@ -245,6 +285,11 @@ import Foundation
         let many = late + (15...25).map { answer($0, "第\($0)条", author: "codex", topic: 13, request: "second") }
         let result = window.observe(snapshot(many), configured: configured)
         precondition(result["codex"]?.map(\.text) == (18...25).map { "第\($0)条" })
+        let oversized = many + [answer(26, String(repeating: "🐾", count: 2049), topic: 13, request: "second")]
+        precondition(window.observe(snapshot(oversized), configured: configured).isEmpty && window.discarded)
+        let fresh = oversized + [answer(27, "新答复", topic: 13, request: "second")]
+        let resumed = window.observe(snapshot(fresh), configured: configured)
+        precondition(resumed["codex"]?.map(\.text) == ["新答复"] && !window.discarded)
         precondition(window.observe(snapshot(many, stage: "interrupted"), configured: configured).isEmpty)
         precondition(window.listeners.isEmpty)
         precondition(window.accept(previous: initial, current: complete, request: "first", open: false, configured: configured))

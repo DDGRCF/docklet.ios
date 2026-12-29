@@ -34,7 +34,7 @@ import Foundation
         ])
         let key = "station-A/session-b"
         try first.saveDraft("草稿\n第二行", id: key)
-        try first.save([message], id: key, title: "测试", station: "A")
+        try first.save([message], id: key, title: "测试", station: "A", tool: "pi")
         first.close()
         let restored = try first.draft(key)
         let unrelated = try second.draft(key)
@@ -42,8 +42,12 @@ import Foundation
         let recovered = try first.messages(key)
         precondition(restored == "草稿\n第二行" && unrelated.isEmpty && otherStation.isEmpty)
         precondition(recovered.first?.markdown == message.markdown)
-        let legacy = try first.list()
-        precondition(legacy.count == 1 && legacy.first?.tool == nil)
+        let firstCopy = try first.list()
+        precondition(firstCopy.count == 1 && firstCopy.first?.tool == "pi")
+        var summary = try JSONSerialization.jsonObject(with: JSONEncoder().encode(firstCopy[0])) as! [String: Any]
+        summary.removeValue(forKey: "tool")
+        let incomplete = try JSONSerialization.data(withJSONObject: summary)
+        precondition((try? JSONDecoder().decode(SavedThread.self, from: incomplete)) == nil)
         try first.save([message, message], id: key, title: "更新", station: "A", tool: "codex")
         let copies = try first.list()
         precondition(copies.first?.tool == "codex")

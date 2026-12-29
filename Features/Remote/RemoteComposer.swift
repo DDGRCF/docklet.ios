@@ -1,11 +1,46 @@
 import SwiftUI
-import QuickLook
 import PhotosUI
+import UniformTypeIdentifiers
+import ImageIO
+
+private struct PastedPicture: Transferable {
+    let data: Data
+    let name: String
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(importedContentType: .image) { data in
+            guard data.count <= PreviewFile.uploadLimit else { throw PreviewFile.Failure.size }
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let type = CGImageSourceGetType(source), let ext = UTType(type as String)?.preferredFilenameExtension
+            else { throw PreviewFile.Failure.name }
+            return PastedPicture(data: data, name: "Pasted." + ext)
+        }
+    }
+}
 
 struct TranscriptHeader: View {
     let chat: RemoteChat
+    @Environment(PreviewRouter.self) private var previews
+
+    private func description(_ context: HandoverReceipt.Context) -> LocalizedStringKey {
+        switch context {
+        case .notRequested: "已交接，未请求上下文"
+        case .empty: "已交接，没有可用的上下文"
+        case .included: "已交接，包含最近的上下文"
+        }
+    }
 
     var body: some View {
+        if let receipt = chat.handover {
+            Button {
+                previews.show(NSLocalizedString("交接原文", comment: "")) {
+                    SelectableSource(text: receipt.prompt)
+                }
+            } label: {
+                Label(description(receipt.context), systemImage: "doc.text.magnifyingglass")
+                    .font(.subheadline).frame(minHeight: 44)
+            }
+        }
         if chat.entry.terminal {
             ScrollView(.horizontal) {
                 Text(verbatim: chat.screen).font(.caption.monospaced()).textSelection(.enabled)
@@ -46,7 +81,7 @@ struct StreamingReply: View {
                         DisclosureGroup("思考") { Text(verbatim: value.string("thinking")) }
                             .font(.callout).foregroundStyle(.secondary)
                     }
-                    Text(verbatim: value.string("text")).lineSpacing(5).textSelection(.enabled)
+                    ReplyProse(source: value.string("text"))
                 }
             }
         }
@@ -56,6 +91,7 @@ struct StreamingReply: View {
 struct ChatMenu: View {
     let chat: RemoteChat
     let space: RemoteWorkspace
+    var avatarController: AgentAvatarController? = nil
     @State private var confirmation: String?
     @State private var stopping = false
     @State private var switching = false
@@ -71,7 +107,7 @@ struct ChatMenu: View {
             }
             if chat.canWrite {
                 if !chat.entry.terminal && !chat.entry.isDesktop {
-                    if width == .regular && space.supportsPTY {
+                    if width == .regular && space.supportsPTY && chat.sharedPTY == nil {
                         Menu("并排终端", systemImage: "rectangle.split.2x1") {
                             Button("新建独立 Shell", systemImage: "plus") {
                                 chat.perform { try await space.start(tool: "shell", cwd: chat.entry.cwd, terminal: true, beside: chat) }
@@ -86,8 +122,11 @@ struct ChatMenu: View {
                     Button("压缩上下文", systemImage: "arrow.down.right.and.arrow.up.left") { chat.panel = .compact }
                 }
                 if supportsModeSwitch {
-                    Button(chat.entry.terminal ? NSLocalizedString("切回对话", comment: "") : NSLocalizedString("切到终端", comment: ""), systemImage: "terminal") { switching = true }
-                        .disabled(chat.busy || chat.running || !chat.requests.isEmpty)
+                    Button(chat.entry.terminal || chat.sharedPTY != nil ? NSLocalizedString("切回对话", comment: "") : NSLocalizedString("切到终端", comment: ""), systemImage: "terminal") {
+                        if chat.supportsSharedTerminal { chat.perform { try await space.switchMode(chat) } }
+                        else { switching = true }
+                    }
+                        .disabled(chat.busy || (!chat.supportsSharedTerminal && (chat.running || chat.inputBlocked)))
                         .accessibilityIdentifier("switchSessionMode")
                 }
                 Button("工作区改动", systemImage: "point.3.connected.trianglepath.dotted") { chat.panel = .context }
@@ -122,6 +161,7 @@ struct ChatMenu: View {
             if chat.canWrite {
                 if chat.running && !chat.entry.terminal {
                     Button("停止生成", systemImage: "stop.fill") {
+                        avatarController?.dialogue.clear()
                         chat.perform { _ = try await chat.link.call("interrupt_turn", chat.base) }
                     }
                 }
@@ -151,9 +191,10 @@ struct ChatMenu: View {
     private var supportsModeSwitch: Bool {
         guard !chat.entry.isDesktop else { return false }
         if chat.entry.terminal {
-            return chat.entry.tool.lowercased() == "pi" && space.capabilities.contains("pi_terminal_return_v1")
+            guard let tool = chat.entry.returnTool else { return false }
+            return space.capabilities.contains(tool == "pi" ? "pi_terminal_return_v1" : "terminal_return_v1")
         }
-        return space.supportsPTY
+        return space.supportsPTY && space.sideTerminal == nil
     }
 
     private var stopLabel: String {
@@ -167,97 +208,177 @@ struct ChatMenu: View {
 }
 
 struct RemoteComposer: View {
+    @Environment(PreviewRouter.self) private var previews
     @Bindable var chat: RemoteChat
     let space: RemoteWorkspace
     let editing: FocusState<Bool>.Binding
     var avatarController: AgentAvatarController? = nil
+    let following: Bool
+    let latest: () -> Void
     let jump: (String) -> Void
+    @Environment(\.scenePhase) private var phase
     @State private var importing = false
     @State private var photos = false
     @State private var pickedPhotos: [PhotosPickerItem] = []
     @State private var selection: AttachmentSelection?
+    @State private var textSelection: TextSelection?
+    @State private var cursor: Int?
+    @State private var compactReady = false
+    @State private var compactDismissed = false
+    @State private var pasteAvailable = false
+    @State private var pastedImage = false
+    @State private var seenPaste = -1
+
+    private var token: ComposerToken? {
+        guard editing.wrappedValue, chat.canWrite, !chat.entry.terminal else { return nil }
+        return ComposerToken(chat.draft, cursor: cursor)
+    }
+
+    private var presentation: ComposerPresentation {
+        ComposerPresentation(
+            active: phase == .active && chat.canWrite && !chat.entry.terminal && !chat.dialog.flag("open") &&
+                !importing && !photos && selection == nil && chat.panel == nil && !previews.isPresenting && chat.error == nil,
+            following: following, suggestions: token != nil, hasContext: chat.message.hasContext,
+            hasRequest: !chat.requests.isEmpty, transferring: chat.progress != nil,
+            pasteAvailable: pasteAvailable && editing.wrappedValue && chat.draft.isEmpty,
+            running: chat.running || chat.busy, usage: chat.options.contextPercent, dismissed: compactDismissed)
+    }
+
+    private func updatePaste() {
+        guard phase == .active, editing.wrappedValue, chat.draft.isEmpty, !chat.message.hasContext else {
+            pasteAvailable = false
+            return
+        }
+        let board = UIPasteboard.general
+        pastedImage = board.hasImages
+        pasteAvailable = seenPaste != board.changeCount && (pastedImage || board.hasStrings)
+    }
+
+    private func dismissPaste() {
+        seenPaste = UIPasteboard.general.changeCount
+        pasteAvailable = false
+    }
+
+    @ViewBuilder private var floating: some View {
+        switch presentation.overlay {
+        case .suggestions:
+            if let token {
+                ComposerSuggestions(chat: chat, space: space, token: token) { value, reference in
+                    guard self.token == token else { return }
+                    if let reference {
+                        guard chat.message.references.count < 3, !chat.message.references.contains(where: { $0.id == reference.id }) else { return }
+                        chat.message.references.append(reference)
+                    }
+                    chat.draft = value
+                    let pos = value.index(value.endIndex, offsetBy: -token.trailing.count)
+                    textSelection = TextSelection(insertionPoint: pos)
+                    cursor = pos.utf16Offset(in: value)
+                }
+                .id(token.query)
+            }
+        case .latest:
+            Button("回到最新", systemImage: "arrow.down", action: latest)
+                .labelStyle(.iconOnly).buttonStyle(MessageButtonStyle())
+                .glassEffect(.regular.interactive(), in: .circle)
+                .accessibilityIdentifier("jumpToLatest")
+        case .compact:
+            if compactReady, let percent = chat.options.contextPercent {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.down.right.and.arrow.up.left").foregroundStyle(SidekickStyle.accent)
+                    Text(String(format: NSLocalizedString("上下文已用 %1$@%%", comment: ""), "\(percent)"))
+                        .foregroundStyle(.secondary)
+                    Button("压缩") { chat.panel = .compact }
+                        .fontWeight(.semibold).frame(minHeight: 44)
+                    Button("关闭", systemImage: "xmark") { compactDismissed = true }
+                        .labelStyle(.iconOnly).buttonStyle(MessageButtonStyle(size: 12))
+                }
+                .font(.subheadline).padding(.leading, 16)
+                .background(SidekickStyle.surface, in: .capsule)
+                .shadow(color: .black.opacity(0.11), radius: 10, y: 2)
+                .accessibilityIdentifier("compactHint")
+            }
+        case .paste:
+            HStack(spacing: 6) {
+                if pastedImage {
+                    PasteButton(payloadType: PastedPicture.self) { images in
+                        dismissPaste()
+                        guard let image = images.first, chat.canWrite else { return }
+                        do {
+                            let file = try PreviewFile(data: image.data, name: image.name)
+                            selection = AttachmentSelection(prepared: [file])
+                        } catch { chat.error = error.localizedDescription }
+                    }
+                    Text("粘贴图片").font(.caption)
+                } else {
+                    PasteButton(payloadType: String.self) { items in
+                        dismissPaste()
+                        chat.draft.append(items.joined(separator: "\n"))
+                    }
+                }
+                Button("关闭", systemImage: "xmark") { dismissPaste() }
+                    .labelStyle(.iconOnly).buttonStyle(MessageButtonStyle(size: 12))
+            }
+            .padding(.leading, 8).background(SidekickStyle.surface, in: .capsule)
+            .shadow(color: .black.opacity(0.11), radius: 10, y: 2)
+            .accessibilityIdentifier("pasteHint")
+        case .none: EmptyView()
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let receipt = chat.receipt {
-                Label(String(format: NSLocalizedString("已提交 · %@", comment: ""), receipt.label), systemImage: "checkmark.shield.fill")
-                    .font(.footnote.weight(.medium)).foregroundStyle(SidekickStyle.accent)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12)
-                    .accessibilityIdentifier("approvalReceipt")
-                    .task(id: receipt.id) {
-                        do { try await Task.sleep(for: .seconds(3)) } catch { return }
-                        if chat.receipt?.id == receipt.id { chat.receipt = nil }
-                    }
-            }
-            transferProgress
             if let issue = chat.storageError {
                 Text(String(format: NSLocalizedString("草稿存储异常 · %@", comment: ""), issue)).font(.footnote).foregroundStyle(.red)
             }
-            if let error = chat.error, chat.panel == nil {
+            if let error = chat.error, chat.panel == nil, chat.inspectedRequest == nil {
                 HStack {
                     Text(error).font(.footnote).foregroundStyle(.red)
                     Spacer()
-                    if chat.connected {
-                        Button("关闭", systemImage: "xmark") { chat.error = nil }.labelStyle(.iconOnly)
-                            .buttonStyle(MessageButtonStyle(size: 13))
-                    }
+                    Button("关闭", systemImage: "xmark") { chat.error = nil }
+                        .labelStyle(.iconOnly).buttonStyle(MessageButtonStyle(size: 13))
                 }
             }
-            if !chat.canWrite || space.link == nil {
+            if chat.entry.tool == "docklet-ui" { EmptyView() }
+            else if !chat.canWrite || space.link == nil {
                 status
             } else {
-                if let request = chat.requests.first, request.number("kind") != 1 {
-                    Button { chat.panel = .request } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "questionmark.bubble.fill")
-                                .font(.system(size: 16, weight: .medium))
-                                .foregroundStyle(Color.orange)
-                                .frame(width: 32, height: 32)
-                                .background(Color.orange.opacity(0.12), in: .rect(cornerRadius: 10))
-                            Text(request.string("title").isEmpty ? NSLocalizedString("等待你的回复", comment: "") : request.string("title"))
-                                .font(.callout.weight(.medium)).lineLimit(2).multilineTextAlignment(.leading)
-                            Spacer(minLength: 4)
-                            Text("查看").font(.subheadline.weight(.semibold)).foregroundStyle(SidekickStyle.accent)
-                        }
-                        .padding(.horizontal, 12).frame(minHeight: 52).contentShape(Rectangle())
-                        .background(Color.orange.opacity(0.075), in: .rect(cornerRadius: 16))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("pendingRequest")
-                }
-                if let quote = chat.quote {
-                    HStack {
-                        Button { jump(quote.id) } label: {
-                            Label(quote.preview, systemImage: "quote.opening").font(.subheadline).lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                        }
-                        .accessibilityIdentifier("jumpToQuote")
-                        Button("取消引用", systemImage: "xmark") { chat.quote = nil }.labelStyle(.iconOnly)
-                            .buttonStyle(MessageButtonStyle(size: 13))
-                            .accessibilityIdentifier("removeQuote")
-                    }
-                    .padding(.leading, 12)
-                    .background(SidekickStyle.accent.opacity(0.06), in: .rect(cornerRadius: 14))
-                }
                 if chat.entry.terminal || chat.dialog.flag("open") { keys }
-                if !chat.entry.terminal, editing.wrappedValue, let token = ComposerToken(chat.draft) {
-                    ComposerSuggestions(chat: chat, token: token)
-                }
-                if let request = chat.requests.first, request.number("kind") == 1 {
-                    InlineApproval(chat: chat, item: request)
-                        .id(request.string("request_id"))
-                }
-                if chat.queuedCount > 0 {
-                    Label(String(format: NSLocalizedString("排队中 · %1$@ 条消息", comment: ""), String(chat.queuedCount)),
-                          systemImage: "clock")
-                        .font(.footnote.weight(.medium)).foregroundStyle(SidekickStyle.accent)
-                        .padding(.horizontal, 12)
-                        .accessibilityIdentifier("queuedInput")
-                }
                 input
+                    .overlay(alignment: .top) {
+                        floating
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.bottom, 8)
+                            .alignmentGuide(.top) { $0[.bottom] }
+                    }
             }
         }
+        .task(id: presentation.overlay) {
+            compactReady = false
+            if presentation.overlay == .compact {
+                do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+                if !Task.isCancelled && presentation.overlay == .compact { compactReady = true }
+            } else if presentation.overlay == .paste {
+                do { try await Task.sleep(for: .seconds(8)) } catch { return }
+                if !Task.isCancelled && presentation.overlay == .paste { dismissPaste() }
+            }
+        }
+        .onChange(of: editing.wrappedValue) { _, _ in updatePaste() }
+        .onChange(of: chat.message.hasContext) { _, _ in updatePaste() }
+        .onChange(of: phase) { _, _ in updatePaste() }
+        .onReceive(NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)) { _ in updatePaste() }
+        .onChange(of: chat.draft) { _, text in
+            if let textSelection, case .selection(let range) = textSelection.indices, range.isEmpty,
+               range.lowerBound <= text.endIndex {
+                cursor = range.lowerBound.utf16Offset(in: text)
+            } else { cursor = nil }
+            if pasteAvailable && !text.isEmpty { dismissPaste() }
+        }
+        .onChange(of: textSelection) { _, value in
+            if let value, case .selection(let range) = value.indices, range.isEmpty, range.lowerBound <= chat.draft.endIndex {
+                cursor = range.lowerBound.utf16Offset(in: chat.draft)
+            } else { cursor = nil }
+        }
+        .onChange(of: chat.conversation) { _, _ in compactDismissed = false }
         .sensoryFeedback(.success, trigger: chat.receipt?.id) { _, new in new != nil }
         .padding(.horizontal, 16).padding(.vertical, 8)
         .frame(maxWidth: SidekickStyle.readingWidth).frame(maxWidth: .infinity)
@@ -265,6 +386,11 @@ struct RemoteComposer: View {
         .sheet(item: $chat.panel) { panel in
             ChatTools(panel: panel, chat: chat, space: space)
                 .presentationDragIndicator(panel == .request ? .visible : .automatic)
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard chat.canWrite, !chat.busy, !urls.isEmpty, urls.count <= 6, urls.allSatisfy(\.isFileURL) else { return false }
+            selection = AttachmentSelection(files: urls)
+            return true
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data], allowsMultipleSelection: true) { result in
             do {
@@ -287,7 +413,6 @@ struct RemoteComposer: View {
         .onChange(of: chat.canWrite) { _, active in
             if !active { selection = nil }
         }
-        .quickLookPreview(Binding(get: { chat.preview }, set: { if $0 == nil { chat.clearPreview() } }))
     }
 
     private var status: some View {
@@ -394,13 +519,22 @@ struct RemoteComposer: View {
     }
 
     private var input: some View {
-        let expanded = editing.wrappedValue || !chat.draft.isEmpty || chat.quote != nil ||
+        let expanded = editing.wrappedValue || !chat.draft.isEmpty || chat.message.hasContext ||
             selection != nil || chat.progress?.uploading == true
-        return ComposerRows(expanded: expanded) {
+        return VStack(spacing: 4) {
+            if chat.progress != nil || chat.message.hasContext { DraftStrip(chat: chat, jump: jump) { transferProgress } }
+            composerRows(expanded: expanded)
+        }
+        .padding(8)
+        .modifier(ComposerSurface(focused: editing.wrappedValue))
+    }
+
+    private func composerRows(expanded: Bool) -> some View {
+        ComposerRows(expanded: expanded) {
             attachmentMenu
         } field: {
             TextField(chat.entry.terminal ? NSLocalizedString("输入终端指令", comment: "") :
-                        NSLocalizedString("发消息，或用 @ 引用文件", comment: ""), text: $chat.draft, axis: .vertical)
+                        NSLocalizedString("发消息，用 @ 引用文件或会话", comment: ""), text: $chat.draft, selection: $textSelection, axis: .vertical)
                 .textInputAutocapitalization(chat.entry.terminal ? .never : .sentences)
                 .focused(editing).lineLimit(1...(expanded ? 6 : 1)).autocorrectionDisabled()
                 .accessibilityIdentifier("remoteDraft")
@@ -419,10 +553,12 @@ struct RemoteComposer: View {
                 modelLabel
             }
         } trailing: {
+            if chat.queuedCount > 0 {
+                Label(String(chat.queuedCount), systemImage: "clock")
+                    .font(.caption.monospacedDigit()).accessibilityIdentifier("queuedInput")
+            }
             sendButton
         }
-        .padding(8)
-        .modifier(ComposerSurface(focused: editing.wrappedValue))
     }
 
     private var modelLabel: some View {
@@ -442,6 +578,16 @@ struct RemoteComposer: View {
 
     private var attachmentMenu: some View {
         Menu {
+            if !chat.unsent.isEmpty {
+                Menu("切换未发送草稿", systemImage: "tray.full") {
+                    ForEach(chat.unsent.indices, id: \.self) { i in
+                        Button { chat.swapUnsent(at: i) } label: {
+                            Text(verbatim: String(chat.unsent[i].payload.prefix(60))).lineLimit(2)
+                        }
+                    }
+                }
+                .disabled(chat.busy)
+            }
             Button("选择照片", systemImage: "photo") { photos = true }
             Button("选择文件", systemImage: "paperclip") { importing = true }
             Button("引用工作区文件", systemImage: "at") { chat.panel = .files }
@@ -455,7 +601,7 @@ struct RemoteComposer: View {
     }
 
     @ViewBuilder private var sendButton: some View {
-        let ready = !chat.inputBlocked && !chat.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let ready = !chat.inputBlocked && chat.message.hasContent
         let running = chat.running && !chat.entry.terminal
         if chat.busy {
             ProgressView().frame(width: 44, height: 44)
@@ -463,6 +609,7 @@ struct RemoteComposer: View {
             HStack(spacing: 0) {
                 if running {
                     Button("停止生成", systemImage: "stop.fill") {
+                        avatarController?.dialogue.clear()
                         chat.perform { _ = try await chat.link.call("interrupt_turn", chat.base) }
                     }
                     .labelStyle(.iconOnly).buttonStyle(MessageButtonStyle())
@@ -470,9 +617,11 @@ struct RemoteComposer: View {
                 }
                 if ready && chat.canQueue {
                     QueueSendButton(steer: chat.config.flag("supports_steer"), send: send)
+                        .keyboardShortcut(.return, modifiers: .command)
                         .accessibilityIdentifier("remoteSend")
                 } else if ready || !running {
                     ComposerSendButton(ready: ready) { send(false) }
+                        .keyboardShortcut(.return, modifiers: .command)
                         .accessibilityIdentifier("remoteSend")
                 }
             }
@@ -482,12 +631,14 @@ struct RemoteComposer: View {
 
     private func send(_ queue: Bool) {
         guard chat.canWrite, !chat.inputBlocked, !chat.busy, !queue || chat.canQueue,
-              !chat.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+              chat.message.hasContent else { return }
+        var accepted: (@MainActor () -> Void)?
         if !chat.entry.terminal {
             editing.wrappedValue = false
-            avatarController?.onSend(text: chat.entry.backend == 3 ? chat.draft : "", after: chat.timeline.messages.last?.id)
+            avatarController?.onSend()
+            accepted = avatarController?.dialogue.onReceipt(text: chat.message.text, after: chat.timeline.latestSequence)
         }
-        chat.send(queue: queue)
+        chat.send(queue: queue, accepted: accepted)
     }
 
     private var keys: some View {

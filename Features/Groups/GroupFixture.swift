@@ -17,9 +17,24 @@ import Foundation
             guard run.isEmpty, request.number("revision") == revision else { throw LinkError.invalid }
             profiles = request.rows("profiles")
             revision += 1
+        case "roles":
+            guard request.number("revision") == revision, request.string("continue_run_id") == run,
+                  !request.rows("role_changes").isEmpty else { throw LinkError.invalid }
+            var edited = profiles
+            for change in request.rows("role_changes") {
+                let tool = change.string("tool")
+                guard ["codex", "pi"].contains(tool) else { throw LinkError.invalid }
+                var profile = edited.first { $0.string("tool") == tool } ?? ["tool": tool]
+                guard profile.string("role") == change.string("previous_role") else { throw LinkError.invalid }
+                profile["role"] = change.string("role")
+                edited.removeAll { $0.string("tool") == tool }
+                edited.append(profile)
+            }
+            profiles = edited
+            revision += 1
         case "send":
             guard request.number("revision") == revision, request.string("continue_run_id") == run,
-                  request.flag("work_sessions"), request.flag("allow_listeners"),
+                  request.flag("allow_listeners"),
                   request["mentions"] as? [String] == ["pi"], !request.string("text").isEmpty else {
                 throw LinkError.invalid
             }
@@ -42,8 +57,7 @@ import Foundation
                             "speakers": ["pi"], "posts": posts]
         let session: Fields = ["tool": "pi", "session_id": "fixture-pi", "conversation_id": "thread-pi",
                                "title": "Preview Pi", "model": "sample", "cwd": "/workspace/Design", "state": "idle"]
-        var response: Fields = ["available": ["codex", "pi"], "profiles_supported": true, "sessions": [session],
-                                "auto_sessions_supported": true, "listeners_supported": true, "interjections_supported": true]
+        var response: Fields = ["available": ["codex", "pi"], "sessions": [session]]
         if action == "list" { response["groups"] = [room] }
         else if action != "get" || request.number("revision") != revision { response["group"] = room }
         return response

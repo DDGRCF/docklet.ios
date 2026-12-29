@@ -3,11 +3,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build
 xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library \
-    Packages/SidekickKit/Sources/Domain/{ChatMessage,DownloadItem,FrameFields,Timeline,InlineMedia,ComposerToken,ProseSection,SessionOptions}.swift Tests/ChatContract.swift -o build/chat-contract
+    Packages/SidekickKit/Sources/Domain/{ChatMessage,DownloadItem,FrameFields,Timeline,InlineMedia,ComposerToken,ReplyPreview,ProseSection,SessionOptions}.swift Tests/ReplyPreviewContract.swift Tests/ChatContract.swift -o build/chat-contract
 build/chat-contract
 xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library \
     Packages/SidekickKit/Sources/Domain/{ChatMessage,DownloadItem,FrameFields,Timeline,InlineMedia,RemoteEntry,HistoryGroup,SessionOptions,SessionProjects}.swift \
-    Packages/SidekickKit/Sources/Session/{ChatChannel,PTYStream,DesktopCandidates}.swift Features/Remote/RemoteChat.swift \
+    Packages/SidekickKit/Sources/Session/{ChatChannel,PTYStream,DesktopCandidates}.swift Features/Remote/{RemoteChat,WorkspaceHistory}.swift \
     Features/Chat/Components/ConversationTranscript.swift Features/Groups/GroupTaskPrompt.swift Tests/ConversationTranscriptContract.swift Tests/WorkstationContract.swift \
     Tests/RemoteContract.swift -o build/remote-contract
 build/remote-contract
@@ -19,7 +19,7 @@ build/library-contract
 xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library \
     Packages/SidekickKit/Sources/Domain/{ChatMessage,DownloadItem,FrameFields,Timeline,InlineMedia,RemoteEntry,SessionOptions}.swift \
     Packages/SidekickKit/Sources/{Session/ChatChannel,Session/PTYStream,Store/PreviewFile}.swift \
-    Features/Remote/{RemoteChat,RemoteMedia}.swift Tests/MediaContract.swift -o build/media-contract
+    Features/Remote/{RemoteChat,RemoteMedia,WorkspaceFiles}.swift Packages/SidekickKit/Sources/Store/DataFileReader.swift Tests/{WorkspaceFileContract,MediaContract}.swift -lsqlite3 -o build/media-contract
 build/media-contract
 xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library \
     Shared/SessionSignal.swift Packages/SidekickKit/Sources/{Domain/FrameFields,Session/ChatChannel,Session/DesktopSession}.swift \
@@ -30,3 +30,12 @@ xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library \
     Packages/SidekickKit/Sources/{Domain/FrameFields,Session/ChatChannel}.swift \
     Features/Groups/{GroupClient,GroupTaskPrompt,GroupDecisionWindow}.swift Tests/GroupContract.swift -o build/group-contract
 build/group-contract
+xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library \
+    Packages/SidekickKit/Sources/Domain/FrameFields.swift Features/Remote/RuntimeSurface.swift Tests/RuntimeSurfaceContract.swift -o build/surface-contract
+build/surface-contract
+xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library \
+    Packages/SidekickKit/Sources/Domain/PreviewSession.swift Tests/PreviewSessionContract.swift -o build/preview-session-contract
+build/preview-session-contract
+xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library \
+    Packages/SidekickKit/Sources/Domain/SessionIDs.swift Tests/SessionIDsContract.swift -o build/session-ids-contract
+build/session-ids-contract

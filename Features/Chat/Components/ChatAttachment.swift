@@ -17,31 +17,60 @@ struct ChatAttachment: View {
     let hash: Data
     var access: AttachmentAccess? = nil
     @Environment(\.scenePhase) private var scene
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var visible = false
     @State private var loading = false
+    @State private var loaded = false
     @State private var failed = false
     @State private var cover: UIImage?
     @State private var excerpt: String?
+    @State private var frames: AttachmentFrames?
+    @State private var playing = false
+    @Environment(PreviewRouter.self) private var previews
 
     private var info: Timeline.Attachment? { access?.info ?? chat?.timeline.attachments[id] }
     private var connected: Bool { access?.connected ?? (chat?.connected == true) }
-    private var active: Bool { visible && scene == .active && connected }
+    private var active: Bool { visible && scene == .active && connected && !previews.isPresenting }
     private var format: InlineMedia { info?.format ?? .file }
 
-    var body: some View {
-        Button {
-            if let access { access.open() } else { chat?.download(id, name: name, expected: hash) }
-        } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                if let cover {
-                    Image(uiImage: cover).resizable().scaledToFit()
-                        .frame(maxWidth: .infinity, maxHeight: format == .image ? 360 : 208)
-                        .clipShape(.rect(cornerRadius: 10))
-                        .overlay {
-                            if format == .video {
-                                Image(systemName: "play.fill").padding(12).background(.regularMaterial, in: Circle())
-                            }
+    private var reservesCover: Bool {
+        guard let info, format != .markdown, format != .text else { return false }
+        return info.thumbnail != nil || format.automaticLimit(size: info.size) != nil
+    }
+
+    @ViewBuilder private var preview: some View {
+        if let cover {
+            if let frames {
+                AnimatedAttachment(frames: frames, cover: cover, playing: $playing)
+            } else {
+                Image(uiImage: cover).resizable().scaledToFit()
+                    .overlay {
+                        if format == .video {
+                            Image(systemName: "play.fill").padding(12).background(.regularMaterial, in: Circle())
                         }
+                    }
+            }
+        } else if failed {
+            Text("预览未载入，点按打开原件").font(.footnote).foregroundStyle(.secondary)
+        } else {
+            Image(systemName: format == .image ? "photo" : "doc").foregroundStyle(.tertiary)
+        }
+    }
+
+    private func open() {
+        if let access { access.open() }
+        else if let chat { previews.open(chat, id: id, name: name, expected: hash) }
+    }
+
+    var body: some View {
+        Button(action: open) {
+            VStack(alignment: .leading, spacing: 6) {
+                if reservesCover {
+                    preview
+                        .frame(maxWidth: .infinity)
+                        .frame(height: format == .image ? 260 : 208)
+                        .background(.primary.opacity(0.035))
+                        .clipShape(.rect(cornerRadius: 10))
                 } else if let excerpt {
                     Group {
                         if format == .markdown {
@@ -63,7 +92,7 @@ struct ChatAttachment: View {
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
                 }
-                if failed && cover == nil {
+                if failed && !reservesCover {
                     Text("预览未载入，点按打开原件").font(.footnote).foregroundStyle(.secondary)
                 }
             }
@@ -73,14 +102,30 @@ struct ChatAttachment: View {
         .accessibilityHint(chat == nil && access == nil ? NSLocalizedString("离线副本不包含附件", comment: "") : NSLocalizedString("打开原件", comment: ""))
         .accessibilityIdentifier(cover == nil && excerpt == nil ? "attachment" : "inlinePreview")
         .disabled(id.isEmpty || chat?.busy == true || !connected)
+        .overlay(alignment: .topTrailing) {
+            if frames != nil {
+                HStack(spacing: 0) {
+                    PlaybackButton(playing: $playing)
+                    Button("展开预览", systemImage: "arrow.up.left.and.arrow.down.right") { open() }
+                }
+                .buttonStyle(PreviewButtonStyle())
+                .background(.regularMaterial, in: Capsule()).padding(6)
+            }
+        }
+        .onChange(of: reduceMotion) { if reduceMotion { playing = false } }
         .onScrollVisibilityChange(threshold: format == .video ? 0.1 : 0.05) { visible = $0 }
         .task(id: active) {
             guard active else {
                 loading = false
-                cover = nil
-                excerpt = nil
+                if !visible || !connected || scene != .active {
+                    cover = nil
+                    frames = nil
+                    loaded = false
+                }
+                if !connected { excerpt = nil }
                 return
             }
+            if excerpt != nil || loaded { return }
             await loadPreview()
         }
     }
@@ -106,7 +151,13 @@ struct ChatAttachment: View {
             try Task.checkCancellation()
             let image: UIImage?
             switch format {
-            case .image: image = await Self.image(payload.data)
+            case .image:
+                image = await Self.image(payload.data)
+                let bytes = payload.data
+                let animation = await Task.detached(priority: .utility) { AttachmentFrames(bytes) }.value
+                try Task.checkCancellation()
+                frames = animation
+                playing = !reduceMotion
             case .pdf, .video: image = try await documentCover(payload.data)
             case .html, .svg:
                 guard let source = String(data: payload.data, encoding: .utf8) else { throw LinkError.invalid }
@@ -121,12 +172,13 @@ struct ChatAttachment: View {
             try Task.checkCancellation()
             guard let image else { throw LinkError.invalid }
             cover = image
+            loaded = true
         } catch {
             if !Task.isCancelled { failed = true }
         }
     }
 
-    private static func image(_ data: Data) async -> UIImage? {
+    static func image(_ data: Data) async -> UIImage? {
         let result = await Task.detached(priority: .utility) { () -> CGImage? in
             guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
             let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,

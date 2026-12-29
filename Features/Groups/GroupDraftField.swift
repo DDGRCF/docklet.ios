@@ -24,7 +24,7 @@ struct GroupDraftField: UIViewRepresentable {
         }
 
         func textViewDidChangeSelection(_ view: UITextView) {
-            if !updating { field.cursor = view.selectedRange.length == 0 ? view.selectedRange.location : -1 }
+            if !updating { field.cursor = view.markedTextRange == nil && view.selectedRange.length == 0 ? view.selectedRange.location : -1 }
         }
 
         func textViewDidChange(_ view: UITextView) {

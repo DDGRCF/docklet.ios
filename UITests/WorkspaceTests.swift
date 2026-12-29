@@ -4,7 +4,7 @@ final class WorkspaceTests: XCTestCase {
     @MainActor
     private func chineseApp() -> XCUIApplication {
         let app = XCUIApplication()
-        app.launchArguments += ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launchArguments += ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN", "-test-reset-session-lists"]
         return app
     }
 
@@ -63,7 +63,18 @@ final class WorkspaceTests: XCTestCase {
         file.tap()
         let draft = app.descendants(matching: .any)["remoteDraft"].firstMatch
         XCTAssertTrue(draft.waitForExistence(timeout: 5))
-        XCTAssertTrue((draft.value as? String)?.contains("@Conversation.swift") == true)
+        let removeFile = app.buttons["removeFile-Conversation.swift"].firstMatch
+        XCTAssertTrue(removeFile.waitForExistence(timeout: 5))
+        let preview = app.buttons["previewFile-Conversation.swift"].firstMatch
+        for _ in 0..<2 {
+            XCTAssertTrue(preview.waitForExistence(timeout: 5))
+            preview.tap()
+            XCTAssertTrue(app.buttons["savePreviewFile"].firstMatch.waitForExistence(timeout: 8))
+            let close = app.buttons["closePreview"].firstMatch
+            close.tap()
+            XCTAssertTrue(close.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(removeFile.exists)
+        }
     }
 
     @MainActor
@@ -89,18 +100,59 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testPreviewReturnsToFilteredTransfers() {
+        let app = chineseApp()
+        app.launchArguments.append("-test-remote-chat")
+        app.launch()
+        let row = app.descendants(matching: .any)["open-live/fixture"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 15))
+        row.tap()
+        let thumbnail = app.buttons["inlinePreview"].firstMatch
+        XCTAssertTrue(thumbnail.waitForExistence(timeout: 15))
+        let close = app.buttons["closePreview"]
+        func checkFile() {
+            XCTAssertTrue(app.buttons["savePreviewFile"].firstMatch.waitForExistence(timeout: 8))
+            XCTAssertTrue(app.buttons["openPreviewFile"].firstMatch.exists)
+            XCTAssertEqual(close.count, 1)
+            close.firstMatch.tap()
+            XCTAssertTrue(close.firstMatch.waitForNonExistence(timeout: 5))
+        }
+        thumbnail.tap()
+        checkFile()
+        app.buttons["chatMenu"].firstMatch.tap()
+        app.buttons["openTransfers"].firstMatch.tap()
+        let search = app.textFields["transferSearch"].firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 6))
+        search.tap()
+        search.typeText("png")
+        let file = app.buttons["attachment-layout"].firstMatch
+        XCTAssertTrue(file.waitForExistence(timeout: 5))
+        file.tap()
+        checkFile()
+        XCTAssertTrue(file.waitForExistence(timeout: 5))
+        XCTAssertEqual(search.value as? String, "png")
+        XCTAssertTrue(app.buttons["closeTools"].firstMatch.exists)
+    }
+
+    @MainActor
     func testArchiveAndRestore() {
         let app = chineseApp()
         openDemo(app)
         let row = app.descendants(matching: .any)["recovery"].firstMatch
         let scope = app.buttons["archiveScope"].firstMatch
         let action = app.descendants(matching: .any)["archive-recovery"].firstMatch
-        for _ in 0..<2 {
+        for step in 0..<2 {
             XCTAssertTrue(row.waitForExistence(timeout: 12))
             row.press(forDuration: 1)
             XCTAssertTrue(action.waitForExistence(timeout: 5))
             action.tap()
             XCTAssertTrue(row.waitForNonExistence(timeout: 5))
+            if step == 0 {
+                app.terminate()
+                openDemo(app)
+                XCTAssertTrue(scope.waitForExistence(timeout: 12))
+                XCTAssertFalse(row.exists)
+            }
             scope.tap()
         }
         XCTAssertTrue(row.waitForExistence(timeout: 6))
@@ -144,7 +196,7 @@ final class WorkspaceTests: XCTestCase {
         let app = chineseApp()
         app.launchArguments.append("-test-remote-chat")
         app.launch()
-        let history = app.buttons["sessionScope-1"].firstMatch
+        let history = app.segmentedControls["sessionScope"].buttons["历史"].firstMatch
         XCTAssertTrue(history.waitForExistence(timeout: 15))
         history.tap()
         let main = app.buttons["open-history/Codex/thread"].firstMatch
@@ -180,25 +232,26 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertTrue(app.buttons["inlinePreview"].firstMatch.waitForExistence(timeout: 15))
         let jump = app.buttons["jumpToLatest"].firstMatch
         if jump.exists {
-            XCTAssertLessThanOrEqual(jump.frame.maxY, request.frame.minY)
+            XCTAssertFalse(jump.frame.intersects(request.frame))
             XCTAssertFalse(jump.frame.intersects(app.buttons["remoteSend"].firstMatch.frame))
         }
-        let deny = app.buttons["approval-deny"].firstMatch
+        XCTAssertTrue(app.buttons["pendingRequest"].firstMatch.waitForExistence(timeout: 12))
+        app.buttons["pendingRequest"].firstMatch.tap()
+        let deny = app.buttons["approval-decline"].firstMatch
         let input = app.descendants(matching: .any)["remoteDraft"].firstMatch
         XCTAssertTrue(deny.waitForExistence(timeout: 10))
-        XCTAssertTrue(input.waitForExistence(timeout: 8))
-        XCTAssertLessThanOrEqual(deny.frame.maxY, input.frame.minY)
+        if input.isHittable { XCTAssertFalse(input.frame.intersects(deny.frame)) }
         XCTAssertTrue(deny.isHittable)
         capture("Approval")
         let expand = app.buttons["expandApprovalCommand"].firstMatch
         XCTAssertTrue(expand.waitForExistence(timeout: 5))
         expand.tap()
-        let closePreview = app.buttons["closeApprovalCommand"].firstMatch
+        let closePreview = app.buttons["closePreview"].firstMatch
         XCTAssertTrue(closePreview.waitForExistence(timeout: 5))
         closePreview.tap()
         XCTAssertTrue(closePreview.waitForNonExistence(timeout: 5))
         XCTAssertTrue(deny.exists)
-        request.tap()
+        app.buttons["closeTools"].firstMatch.tap()
         XCTAssertTrue(deny.waitForNonExistence(timeout: 8))
         capture("RemoteChat")
         request.tap()
@@ -216,13 +269,15 @@ final class WorkspaceTests: XCTestCase {
         let row = app.descendants(matching: .any)["open-live/fixture"].firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 15))
         row.tap()
-        let deny = app.buttons["approval-deny"].firstMatch
+        XCTAssertTrue(app.buttons["pendingRequest"].firstMatch.waitForExistence(timeout: 12))
+        let deny = app.buttons["approval-decline"].firstMatch
         let input = app.descendants(matching: .any)["remoteDraft"].firstMatch
         let send = app.buttons["remoteSend"].firstMatch
-        XCTAssertTrue(deny.waitForExistence(timeout: 12))
         input.tap()
         input.typeText("314")
         XCTAssertFalse(send.isEnabled)
+        app.buttons["pendingRequest"].firstMatch.tap()
+        XCTAssertTrue(deny.waitForExistence(timeout: 12))
         XCTAssertTrue(deny.isHittable)
         deny.tap()
         XCTAssertTrue(deny.waitForNonExistence(timeout: 5))
@@ -272,7 +327,9 @@ final class WorkspaceTests: XCTestCase {
         let row = app.descendants(matching: .any)["open-live/fixture"].firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 15))
         row.tap()
-        let deny = app.buttons["approval-deny"].firstMatch
+        XCTAssertTrue(app.buttons["pendingRequest"].firstMatch.waitForExistence(timeout: 12))
+        app.buttons["pendingRequest"].firstMatch.tap()
+        let deny = app.buttons["approval-decline"].firstMatch
         XCTAssertTrue(deny.waitForExistence(timeout: 12))
         deny.tap()
         XCTAssertTrue(deny.waitForNonExistence(timeout: 15))
@@ -332,6 +389,7 @@ final class WorkspaceTests: XCTestCase {
     @MainActor
     private func openDemo(_ app: XCUIApplication) {
         app.launch()
+        app.launchArguments.removeAll { $0 == "-test-reset-session-lists" }
         let demo = app.buttons["openDemo"]
         XCTAssertTrue(demo.waitForExistence(timeout: 12))
         demo.tap()

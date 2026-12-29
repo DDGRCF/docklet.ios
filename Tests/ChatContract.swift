@@ -3,6 +3,41 @@ import Foundation
 @main
 struct ChatContract {
     static func main() {
+        replyPreviewContract()
+        let mixedToken = ComposerToken("检查＠组件，完成后测试", cursor: 5)
+        precondition(mixedToken?.inserting("Sources/View.swift") == "检查@Sources/View.swift ，完成后测试")
+        precondition(ComposerToken("引用@cdx")?.matches("Codex") == true)
+        precondition(ComposerToken("> @测试") == nil)
+        precondition(ComposerToken("🙂@x", cursor: 1) == nil)
+        var ui = ComposerPresentation(usage: 85)
+        precondition(ui.overlay == .compact)
+        ui.pasteAvailable = true
+        precondition(ui.overlay == .paste)
+        ui.hasContext = true
+        precondition(ui.overlay == .none)
+        ui.suggestions = true
+        precondition(ui.overlay == .suggestions)
+        ui.hasRequest = true
+        precondition(ui.overlay == .suggestions)
+        ui.suggestions = false
+        ui.following = false
+        precondition(ui.overlay == .latest)
+        ui.following = true
+        ui.hasContext = false
+        precondition(ui.overlay == .none)
+        ui.hasRequest = false
+        ui.transferring = true
+        precondition(ui.overlay == .none)
+        ui.transferring = false
+        ui.pasteAvailable = false
+        ui.running = true
+        precondition(ui.overlay == .none)
+        ui.running = false
+        ui.dismissed = true
+        precondition(ui.overlay == .none)
+        ui.dismissed = false
+        ui.usage = nil
+        precondition(ui.overlay == .none)
         let prompt = ChatMessage(id: "q", role: .user, blocks: [.text("找一下 Swift 代码")])
         let answer = ChatMessage(id: "a", role: .assistant, blocks: [
             .text("Swift 示例"), .code(filename: "Test.swift", source: "let x = 42"), .text("下文")
@@ -89,20 +124,42 @@ struct ChatContract {
         precondition(InlineMedia.pdf.automaticLimit(size: 524289) == nil)
         precondition(InlineMedia.file.automaticLimit(size: 100) == nil)
         precondition(InlineMedia(name: "chart.svg", mime: "image/svg+xml", kind: 1) == .svg)
+        let fileFormats: [(String, String, DocumentFormat)] = [
+            ("REPORT.DOCX", "application/zip", .system), ("表格.xlsm", "application/zip", .system),
+            ("账单.ods", "application/zip", .system), ("报告.pages", "application/zip", .system),
+            ("file", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", .system),
+            ("图.dwg", "image/png", .system), ("file", "image/vnd.adobe.photoshop", .system),
+            ("archive.ZIP", "application/octet-stream", .zip), ("file", " APPLICATION/ZIP ; version=1", .zip),
+            ("data.db3", "", .sqlite), ("file", "application/x-sqlite3", .sqlite),
+            ("notes.MD", "text/plain", .markdown), ("file", "text/markdown; charset=utf-8", .markdown),
+            ("page.xhtml", "application/xml", .html), ("a.png", "text/html", .html),
+            ("pic.svg", "image/png", .svg), ("file", "image/svg+xml; charset=utf-8", .svg),
+            ("Makefile", "", .text), ("src/.env", "", .text), ("file", "application/ld+json", .text),
+            ("clip.GIF", "", .animated), ("file", "image/webp", .animated),
+            ("file", "application/pdf", .pdf), ("record.wav", "", .audio),
+            ("file", "video/mp4", .video), ("image.heif", "", .image), ("file", "*/*", .system),
+        ]
+        for (name, mime, expected) in fileFormats {
+            precondition(DocumentFormat(name: name, mime: mime) == expected, name)
+        }
+        precondition(InlineMedia(name: "图.psd", mime: "image/png", kind: 1) == .file)
+        precondition(InlineMedia(name: "文档.docx", mime: "application/zip", kind: 1) == .file)
+        precondition(InlineMedia(name: "image", mime: "", kind: 1) == .image)
+        precondition(InlineMedia(name: "video", mime: "", kind: 2) == .video)
         var received = Timeline()
         let media: Fields = ["media_id": "one", "filename": "图.png", "size_bytes": "128", "thumbnail": "AQID"]
-        received.merge([["seq": 1, "id": "file", "role": 2, "parts": [["media": media]]]], conversation: "a")
+        received.merge([["conversation_id": "a", "seq": 1, "id": "file", "role": 2, "parts": [["media": media]]]], conversation: "a")
         precondition(received.attachments["one"]?.size == 128 && received.attachments["one"]?.thumbnail == Data([1,2,3]))
         precondition(received.messages.first?.markdown == "图.png")
         var image = media
         image["path"] = "/work/图.png"
         let body: Fields = ["text": ["text": "前文\n![图](file:///work/图.png)\n后文\n![图](图.png)\n[普通](图.png)"]]
-        received.merge([["seq": 2, "id": "img", "role": 2, "parts": [body, ["media": image]]]], conversation: "a")
+        received.merge([["conversation_id": "a", "seq": 2, "id": "img", "role": 2, "parts": [body, ["media": image]]]], conversation: "a")
         let blocks = received.displayBlocks(for: received.messages[1])
         precondition(blocks.map(\.markdown) == ["前文","图.png","后文\n[普通](图.png)"])
         precondition(received.messages[1].markdown.contains("![图]"))
         let second: Fields = ["media_id": "two", "filename": "图.png", "size_bytes": "16", "sha256_plain": "AQID"]
-        received.merge([["seq": 3, "id": "another", "role": 2, "parts": [["media": second]]]], conversation: "a")
+        received.merge([["conversation_id": "a", "seq": 3, "id": "another", "role": 2, "parts": [["media": second]]]], conversation: "a")
         let mediaCatalog = DownloadItem.attachments(in: received.messages) { received.attachments[$0]?.size ?? 0 }
         precondition(mediaCatalog.map(\.id) == ["two", "one"] && mediaCatalog[0].hash == Data([1,2,3]))
         precondition(mediaCatalog[0].size == 16 && mediaCatalog[1].size == 128)
@@ -118,21 +175,36 @@ struct ChatContract {
         var unrelated = earlier
         unrelated["seq"] = "8"
         unrelated["conversation_id"] = "b"
+        var unbound = earlier
+        unbound.removeValue(forKey: "conversation_id")
+        unbound["seq"] = "7"
+        var unknown = earlier
+        unknown["seq"] = "6"
+        unknown["role"] = 5
         timeline.merge([live], conversation: "a")
-        timeline.merge([stale, unrelated, earlier], conversation: "a", more: true)
+        timeline.merge([stale, unrelated, unbound, unknown, earlier], conversation: "a", more: true)
         precondition(timeline.hasMore && timeline.messages.map(\.id) == ["9/m9", "10/m10"])
         precondition(timeline.messages.last?.preview == "新回复")
         precondition(timeline.earliest?.string("message_id") == "m9")
         precondition(ChatMessage.results(in: timeline.messages, query: "value") == ["10/m10"])
+        precondition(!timeline.accept(event: 0) && !timeline.accept(event: -1) && timeline.lastEvent == 0)
         precondition(timeline.accept(event: 2))
-        precondition(!timeline.accept(event: 2) && !timeline.accept(event: 1))
-        timeline.updateDraft(["turn_id": "t1", "revision": "8", "text": "新"])
-        timeline.updateDraft(["turn_id": "t1", "revision": "7", "text": "旧"])
+        precondition(!timeline.accept(event: 2) && !timeline.accept(event: 1) && !timeline.accept(event: 0))
+        precondition(timeline.updateDraft(["turn_id": "t1", "revision": "8", "text": "新"]))
+        precondition(!timeline.updateDraft(["turn_id": "t1", "revision": "7", "text": "旧"]))
+        precondition(!timeline.updateDraft(["turn_id": "t1", "revision": "8", "text": "重复"]))
+        precondition(!timeline.updateDraft(["revision": "9"]))
+        precondition(!timeline.updateDraft(["turn_id": " ", "revision": "9"]))
+        precondition(!timeline.updateDraft(["turn_id": "t2"]))
+        precondition(!timeline.updateDraft(["turn_id": "t2", "revision": "0"]))
+        precondition(!timeline.updateDraft(["turn_id": "t2", "revision": "-1"]))
         precondition(timeline.streaming.string("text") == "新")
-        timeline.updateDraft(["turn_id": "t2", "revision": "1", "text": "下一轮"])
+        precondition(timeline.updateDraft(["turn_id": "t2", "revision": "1", "text": "下一轮"]))
         precondition(timeline.streaming.string("text") == "下一轮")
         timeline.reset()
         precondition(timeline.earliest == nil && timeline.messages.isEmpty && timeline.lastEvent == 2)
+        timeline.prepareReconnect()
+        precondition(!timeline.accept(event: 0) && timeline.accept(event: 1))
         print("Chat search, quotation and timeline passed")
     }
 }

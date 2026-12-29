@@ -25,7 +25,7 @@ struct OfflineThreads: View {
                     OfflineReader(library: library, copy: copy)
                 } label: {
                     HStack(spacing: 12) {
-                        if let tool = copy.tool { AgentIcon(tool: tool) }
+                        AgentIcon(tool: copy.tool)
                         VStack(alignment: .leading, spacing: 6) {
                             Text(verbatim: title(copy)).font(.headline)
                             let savedAt = copy.savedAt.formatted(date: .abbreviated, time: .shortened)

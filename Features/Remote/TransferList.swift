@@ -2,6 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct TransferList: View {
+    @Environment(PreviewRouter.self) private var previews
     let chat: RemoteChat
     let space: RemoteWorkspace
     private enum Scope { case attachments, downloads, uploads }
@@ -23,6 +24,9 @@ struct TransferList: View {
         }.pickerStyle(.segmented)
             .disabled(worker != nil)
             .task { if worker == nil { load() } }
+            .onChange(of: previews.isPresenting) { _, active in
+                if !active && worker == nil { load() }
+            }
             .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
                 switch result {
                 case .success(let folder):
@@ -65,7 +69,7 @@ struct TransferList: View {
                 if uploads.isEmpty { empty }
                 ForEach(uploads) { item in
                     Button {
-                        chat.draft += (chat.draft.isEmpty ? "" : "\n") + "@" + item.reference + " "
+                        chat.addFile(item.reference)
                         chat.panel = nil
                     } label: {
                         Label(item.name, systemImage: "quote.opening").lineLimit(2).truncationMode(.middle)
@@ -122,8 +126,7 @@ struct TransferList: View {
             if rows.isEmpty { empty }
             ForEach(rows) { item in
                 Button {
-                    chat.panel = nil
-                    chat.download(item.id, name: item.name, expected: item.hash)
+                    previews.open(chat, id: item.id, name: item.name, expected: item.hash)
                 } label: {
                     HStack {
                         VStack(alignment: .leading) {
@@ -144,8 +147,7 @@ struct TransferList: View {
                 .accessibilityIdentifier("attachment-" + item.id)
                 .contextMenu {
                     Button("重新下载", systemImage: "arrow.clockwise") {
-                        chat.panel = nil
-                        chat.download(item.id, name: item.name, expected: item.hash, reload: true)
+                        previews.open(chat, id: item.id, name: item.name, expected: item.hash, reload: true)
                     }
                 }
                 .disabled(chat.busy || !chat.connected || worker != nil)

@@ -4,9 +4,7 @@ struct CodeSnippet: View {
     let filename: String
     let code: String
     let query: String
-    @State private var expanded = false
-    @State private var copiedAt: Int?
-    @Environment(\.scenePhase) private var scenePhase
+    @Environment(PreviewRouter.self) private var previews
 
     var body: some View {
         VStack(spacing: 0) {
@@ -18,7 +16,9 @@ struct CodeSnippet: View {
                     .font(.footnote.monospaced().weight(.medium))
                 Spacer(minLength: 0)
                 Button {
-                    expanded = true
+                    previews.show(filename) {
+                        CodeReader(filename: filename, code: code, query: query)
+                    }
                 } label: {
                     Image(systemName: "arrow.up.left.and.arrow.down.right")
                         .frame(width: 44, height: 44)
@@ -27,62 +27,80 @@ struct CodeSnippet: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("展开代码")
                 .accessibilityIdentifier("expandCode")
-                Button {
-                    UIPasteboard.general.string = code
-                    copiedAt = UIPasteboard.general.changeCount
-                } label: {
-                    Image(systemName: copiedAt == nil ? "doc.on.doc" : "checkmark")
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(copiedAt == nil ? NSLocalizedString("复制代码", comment: "") : NSLocalizedString("已复制", comment: ""))
-                .accessibilityIdentifier("copyCode")
-                .onReceive(NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)) { _ in
-                    checkClipboard()
-                }
-                .onChange(of: scenePhase) { _, phase in
-                    if phase == .active { checkClipboard() }
-                }
+                CopyCodeButton(code: code)
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("copyCode")
             }
             .font(.system(size: 15, weight: .medium))
             .padding(.leading, 14)
             .padding(.trailing, 4)
             .overlay(alignment: .bottom) { Rectangle().fill(.white.opacity(0.10)).frame(height: 1) }
             ScrollView(.horizontal) {
-                source.padding(16)
+                CodeText(filename: filename, code: code, query: query, expanded: false).padding(16)
             }
         }
         .foregroundStyle(.white)
         .background(SidekickStyle.editor)
         .clipShape(.rect(cornerRadius: 18))
-        .sheet(isPresented: $expanded) {
-            NavigationStack {
-                ScrollView([.vertical, .horizontal]) {
-                    source.padding(20)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .foregroundStyle(.white)
-                .background(SidekickStyle.editor)
-                .navigationTitle(filename)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("完成") { expanded = false }
-                    }
-                    ToolbarItem(placement: .primaryAction) {
-                        ShareLink(item: code)
-                    }
-                }
+    }
+}
+
+/// 路由只保留这次操作的源码与查找词，原消息滚出列表后仍可阅读和分享。
+struct CodeReader: View {
+    let filename: String
+    let code: String
+    var query = ""
+
+    var body: some View {
+        ScrollView([.vertical, .horizontal]) {
+            CodeText(filename: filename, code: code, query: query, expanded: true).padding(20)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .foregroundStyle(.white)
+        .background(SidekickStyle.editor)
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                CopyCodeButton(code: code)
+                ShareLink(item: code)
             }
+        }
+    }
+}
+
+struct CopyCodeButton: View {
+    let code: String
+    @State private var copiedAt: Int?
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        Button {
+            UIPasteboard.general.string = code
+            copiedAt = UIPasteboard.general.changeCount
+        } label: {
+            Image(systemName: copiedAt == nil ? "doc.on.doc" : "checkmark")
+                .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+        }
+        .accessibilityLabel(copiedAt == nil ? NSLocalizedString("复制代码", comment: "") : NSLocalizedString("已复制", comment: ""))
+        .onReceive(NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)) { _ in
+            checkClipboard()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { checkClipboard() }
         }
     }
 
     private func checkClipboard() {
         if let copiedAt, copiedAt != UIPasteboard.general.changeCount { self.copiedAt = nil }
     }
+}
 
-    private var source: some View {
+private struct CodeText: View {
+    let filename: String
+    let code: String
+    let query: String
+    let expanded: Bool
+
+    var body: some View {
         let count = code.split(separator: "\n", omittingEmptySubsequences: false).count
         return HStack(alignment: .firstTextBaseline, spacing: 16) {
             Text((1...count).map { String($0) }.joined(separator: "\n"))

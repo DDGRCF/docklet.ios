@@ -7,7 +7,7 @@ struct SavedThread: Identifiable, Codable, Hashable {
     let station: String
     let savedAt: Date
     let count: Int
-    let tool: String?
+    let tool: String
 }
 
 /// A separate directory per device registration. Only a user action stores message contents.
@@ -40,7 +40,6 @@ struct SavedThread: Identifiable, Codable, Hashable {
         let schema = """
         PRAGMA secure_delete = ON;
         CREATE TABLE IF NOT EXISTS drafts (id BLOB PRIMARY KEY, body BLOB NOT NULL);
-        DROP TABLE IF EXISTS summaries;
         CREATE TABLE IF NOT EXISTS downloads (
             station BLOB NOT NULL, media BLOB NOT NULL, body BLOB NOT NULL, PRIMARY KEY(station, media)
         );
@@ -105,7 +104,7 @@ struct SavedThread: Identifiable, Codable, Hashable {
         }
     }
 
-    func save(_ messages: [ChatMessage], id: String, title: String, station: String, tool: String? = nil) throws {
+    func save(_ messages: [ChatMessage], id: String, title: String, station: String, tool: String) throws {
         let copy = SavedThread(id: id, title: title, station: station, savedAt: Date(), count: messages.count, tool: tool)
         let encoder = JSONEncoder()
         let values = [Data(id.utf8), try encoder.encode(copy), try encoder.encode(messages)]

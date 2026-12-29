@@ -12,6 +12,7 @@ struct GroupTaskPrompt {
     let files, missing: [String]
     let review, pending: Bool
     let replies: [Reply]
+    private(set) var roles: [Reply] = []
     private let canDeclare, canStaySilent: Bool
 
     var lookupTitle: String? {
@@ -26,7 +27,7 @@ struct GroupTaskPrompt {
     var summary: String {
         if let lookupTitle, replies.isEmpty { return lookupTitle }
         let body = ([question] + files).filter { !$0.isEmpty }
-        let peers = replies.map { $0.author + " · " + $0.text }
+        let peers = (roles + replies).map { $0.author + " · " + $0.text }
         return (body + peers + missing).joined(separator: "\n")
     }
 
@@ -61,14 +62,41 @@ struct GroupTaskPrompt {
         lookup = nil
         let me = payload.string("self")
         let tools = ["pi", "codex", "claude"]
-        guard tools.contains(me), let history = payload["public_history"] as? [Fields] else { return nil }
+        guard tools.contains(me) else { return nil }
+        if payload["group_roles"] != nil {
+            guard intro.hasPrefix("接续本轮群聊。用户调整了群内分工。"), intro.contains("NO_REPLY"), lines.count == 1,
+                  let changes = payload["group_roles"] as? [String: String],
+                  (2...3).contains(changes.count), changes[me] != nil, Set(changes.keys).isSubset(of: tools),
+                  changes.values.allSatisfy({ $0.utf8.count <= 512 && $0.rangeOfCharacter(from: .controlCharacters) == nil })
+            else { return nil }
+            let names = payload.object("names")
+            roles = tools.compactMap { tool in
+                guard let role = changes[tool] else { return nil }
+                let author = names.string(tool)
+                return Reply(author: author.isEmpty ? tool.capitalized : author, text: role.isEmpty ? "—" : role)
+            }
+            if payload.count == 2 {
+                member = me.capitalized
+                role = ""
+                question = ""
+                files = []
+                missing = []
+                review = true
+                pending = false
+                canDeclare = false
+                canStaySilent = true
+                replies = []
+                return
+            }
+        }
+        guard let history = payload["public_history"] as? [Fields] else { return nil }
         let stage = payload.string("stage")
         review = stage == "review"
         canDeclare = !update && intro.contains("group_self")
         canStaySilent = review || intro.contains("NO_REPLY")
         let absent = payload["missing_responses"] as? [String] ?? []
         if update {
-            let allowed: Set<String> = ["self", "stage", "turn", "topic", "names", "public_history",
+            let allowed: Set<String> = ["self", "stage", "turn", "topic", "names", "public_history", "group_roles",
                                         "missing_responses", "older_messages_omitted", "awaiting_delivery"]
             guard lines.count == 1, intro.contains("NO_REPLY"), review, allowed.isSuperset(of: payload.keys),
                   payload.string("turn").wholeMatch(of: #/[A-Za-z0-9_-]{12,64}/#) != nil,
@@ -89,7 +117,7 @@ struct GroupTaskPrompt {
                 last = seq
             }
             pending = payload.flag("awaiting_delivery")
-            guard pending == (rows.isEmpty && absent.isEmpty) else { return nil }
+            guard pending == (rows.isEmpty && absent.isEmpty && roles.isEmpty) else { return nil }
             member = display(me)
             role = ""
             question = ""

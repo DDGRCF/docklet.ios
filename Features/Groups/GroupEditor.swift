@@ -1,12 +1,13 @@
 import SwiftUI
 
 enum GroupEditing: Identifiable, Equatable {
-    case manage, invite, member(String)
+    case manage, roles, invite, member(String)
 
     var id: String {
         switch self {
         case .manage: "manage"
         case .invite: "invite"
+        case .roles: "roles"
         case let .member(tool): tool
         }
     }
@@ -55,7 +56,7 @@ struct GroupEditor: View {
 
     private func save(_ draft: GroupSettings, deleting: Bool = false) {
         let before = client.room
-        var body = draft.command(room: before, request: request, profilesSupported: client.profilesSupported)
+        var body = draft.command(room: before, request: request)
         if deleting { body["action"] = "delete" }
         Task {
             guard await client.submit(space.link, body) else { return }
@@ -100,8 +101,7 @@ struct GroupEditor: View {
             }
         }
         .sheet(item: $member) { target in
-            GroupMemberEditor(original: settings, tool: target.id, sessions: sessions, faces: faces,
-                              automatic: client.autoSessionsSupported) { settings = $0 }
+            GroupMemberEditor(original: settings, tool: target.id, sessions: sessions, faces: faces) { settings = $0 }
         }
         .sheet(item: $avatar) { target in
             let profile = settings.profile(target.id)
@@ -125,15 +125,11 @@ struct GroupEditor: View {
                 }
             }
             Section("选择 2–3 位成员") {
-                if client.profilesSupported {
-                    Button("从已有会话邀请", systemImage: "person.badge.plus") { inviting = true }
-                }
+                Button("从已有会话邀请", systemImage: "person.badge.plus") { inviting = true }
                 ForEach(tools, id: \.self) { tool in row(tool) }
                 if client.available.count < 2 { Text("工作站上至少需要两种可用工具（Codex、Claude、Pi）。") }
             }
-            if client.autoSessionsSupported {
-                Text("未关联的成员首次接到任务时会自动创建工作会话，使用工作站的默认目录和权限。")
-            }
+            Text("未关联的成员首次接到任务时会自动创建工作会话，使用工作站的默认目录和权限。")
             Text("群内消息和附件对已配对设备可见。发言成员的模型服务商会收到近期群消息和本轮可解析的附件内容。")
             if client.room != nil {
                 Text("新成员也能看到保留的群记录。")
@@ -180,6 +176,9 @@ struct GroupEditor: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(verbatim: profile.name.isEmpty ? tool.capitalized : profile.name + " · " + tool.capitalized)
                             .foregroundStyle(.primary).lineLimit(1)
+                        if active && !profile.role.isEmpty {
+                            Text(verbatim: profile.role).font(.caption).lineLimit(1).foregroundStyle(SidekickStyle.accent)
+                        }
                         if active && profile.bound {
                             Text(session?.title ?? NSLocalizedString("原会话离线", comment: "")).lineLimit(1)
                                 .font(.caption).foregroundStyle(.secondary)
@@ -193,7 +192,7 @@ struct GroupEditor: View {
                 }.contentShape(Rectangle())
             }
             .accessibilityAddTraits(active ? .isSelected : [])
-            if active && client.profilesSupported {
+            if active {
                 Button("成员设置", systemImage: "slider.horizontal.3") { member = GroupEditorTarget(id: tool) }
                     .labelStyle(.iconOnly).frame(width: 44, height: 44)
             }
@@ -206,19 +205,17 @@ private struct GroupMemberEditor: View {
     let tool: String
     let sessions: [GroupSession]
     let faces: GroupFaces
-    let automatic: Bool
     let apply: (GroupSettings) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var profile: GroupProfile
     @State private var inviting = false
 
     init(original: GroupSettings, tool: String, sessions: [GroupSession], faces: GroupFaces,
-         automatic: Bool, apply: @escaping (GroupSettings) -> Void) {
+         apply: @escaping (GroupSettings) -> Void) {
         self.original = original
         self.tool = tool
         self.sessions = sessions.filter { $0.tool == tool }
         self.faces = faces
-        self.automatic = automatic
         self.apply = apply
         _profile = State(initialValue: original.profile(tool))
     }
@@ -240,7 +237,7 @@ private struct GroupMemberEditor: View {
             Form {
                 Section(tool.capitalized) {
                     TextField("群昵称", text: $profile.name)
-                    TextField("职责", text: $profile.role)
+                    GroupRoleField(role: $profile.role)
                     if duplicate { Text("这个群昵称已被使用。").foregroundStyle(.red) }
                     if !profile.valid { Text("请检查群昵称、职责长度和模型 ID。").foregroundStyle(.red) }
                 }
@@ -267,7 +264,7 @@ private struct GroupMemberEditor: View {
                                 }
                             }
                         }
-                        if automatic { Text("未关联的成员首次接到任务时会自动创建工作会话，使用工作站的默认目录和权限。") }
+                        Text("未关联的成员首次接到任务时会自动创建工作会话，使用工作站的默认目录和权限。")
                     }
                 }
             }
@@ -384,5 +381,118 @@ private struct GroupInvites: View {
         } message: { session in
             Text(verbatim: [session.tool.capitalized, session.title, session.cwd].filter { !$0.isEmpty }.joined(separator: "\n"))
         }
+    }
+}
+
+private struct GroupRoleField: View {
+    @Binding var role: String
+
+    var body: some View {
+        HStack {
+            TextField("职责", text: $role)
+            Menu {
+                Button("审批者") { role = NSLocalizedString("审批者", comment: "") }
+                Button("执行者") { role = NSLocalizedString("执行者", comment: "") }
+                Button("产品经理") { role = NSLocalizedString("产品经理", comment: "") }
+                if !role.isEmpty {
+                    Divider()
+                    Button("清除职责", role: .destructive) { role = "" }
+                }
+            } label: {
+                Image(systemName: "chevron.up.chevron.down").frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("选择职责")
+        }
+        if role.utf8.count > 512 || role.rangeOfCharacter(from: .controlCharacters) != nil {
+            Text("职责不能换行，最多 512 字节。").font(.footnote).foregroundStyle(.red)
+        }
+    }
+}
+
+struct GroupRolesEditor: View {
+    let client: GroupClient
+    let room: AgentRoom
+    let faces: GroupFaces
+    let space: GroupHost
+    @Environment(\.dismiss) private var dismiss
+    @State private var base: AgentRoom
+    @State private var edits: [String: String] = [:]
+    @State private var latest: AgentRoom?
+    @State private var checking = false
+
+    init(client: GroupClient, room: AgentRoom, faces: GroupFaces, space: GroupHost) {
+        self.client = client
+        self.room = room
+        self.faces = faces
+        self.space = space
+        _base = State(initialValue: room)
+    }
+
+    private var busy: Bool { client.busy || checking }
+
+    private func save() {
+        guard !busy, latest == nil, let command = base.rolesCommand(edits) else { return }
+        checking = true
+        Task {
+            defer { checking = false }
+            if await client.submit(space.link, command) {
+                dismiss()
+            } else {
+                await client.refresh(space.link)
+                if let next = client.room, next.id == base.id, next.revision != base.revision { latest = next }
+                if client.room == nil { dismiss() }
+            }
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    ForEach(base.members, id: \.self) { tool in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 8) {
+                                GroupPortrait(faces: faces, room: base, tool: tool, size: 26)
+                                Text(verbatim: faces.name(base, tool)).font(.headline)
+                            }
+                            GroupRoleField(role: Binding(get: { edits[tool] ?? base.profiles[tool]?.role ?? "" },
+                                                         set: { edits[tool] = $0 }))
+                                .accessibilityIdentifier("groupRole-" + tool)
+                            if let latest, latest.profiles[tool]?.role != base.profiles[tool]?.role {
+                                LabeledContent("工作站当前职责", value: latest.profiles[tool]?.role ?? "—")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                } footer: {
+                    Text("分工只调整成员职责，不改变会话权限，也不会撤销已完成的操作。")
+                }
+                if let next = latest {
+                    Section {
+                        Text("群聊已有更新，请核对后重新保存。")
+                        Button("按最新分工重新编辑") {
+                            edits = edits.filter { tool, role in
+                                next.members.contains(tool) && (base.profiles[tool]?.role ?? "") != role
+                            }
+                            base = next
+                            latest = nil
+                            client.failed = false
+                        }
+                    }
+                } else if client.failed {
+                    Text("操作未确认，请先核对群记录再重试。").foregroundStyle(.red)
+                }
+            }
+            .navigationTitle("分工").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存", action: save).disabled(latest != nil || base.rolesCommand(edits) == nil)
+                        .accessibilityIdentifier("saveGroupRoles")
+                }
+            }
+        }
+        .disabled(busy)
+        .interactiveDismissDisabled(busy)
     }
 }

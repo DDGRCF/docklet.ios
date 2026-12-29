@@ -31,16 +31,19 @@ struct Timeline {
     }
 
     mutating func accept(event: Int) -> Bool {
-        if event == 0 { return true }
         guard event > lastEvent else { return false }
         lastEvent = event
         return true
     }
 
-    mutating func updateDraft(_ draft: Fields) {
-        if draft.string("turn_id") == streaming.string("turn_id"),
-           draft.number("revision") < streaming.number("revision") { return }
+    @discardableResult
+    mutating func updateDraft(_ draft: Fields) -> Bool {
+        let turn = draft.string("turn_id")
+        let incoming = draft.number("revision")
+        guard !turn.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, incoming > 0,
+              turn != streaming.string("turn_id") || incoming > streaming.number("revision") else { return false }
         streaming = draft
+        return true
     }
 
     mutating func reset() {
@@ -54,18 +57,21 @@ struct Timeline {
     }
 
     mutating func merge(_ rows: [Fields], conversation: String, more: Bool? = nil) {
+        guard !conversation.isEmpty, !conversation.hasPrefix("_pending_") else { return }
         if let more { hasMore = more }
         for row in rows {
             let seq = row.number("seq")
-            guard seq > 0, row.string("conversation_id").isEmpty || conversation == row.string("conversation_id"),
+            guard seq > 0, row.string("conversation_id") == conversation,
                   more == nil || entries[seq] == nil else { continue }
-            anchors[seq] = row.string("id")
-            let role: ChatMessage.Role = switch row.number("role") {
-            case 1: .user
-            case 2: .assistant
-            case 4: .tool
-            default: .system
+            let role: ChatMessage.Role
+            switch row.number("role") {
+            case 1: role = .user
+            case 2: role = .assistant
+            case 3: role = .system
+            case 4: role = .tool
+            default: continue
             }
+            anchors[seq] = row.string("id")
             let parts = row.rows("parts")
             for part in parts {
                 guard let media = part["media"] as? Fields, !media.string("media_id").isEmpty else { continue }

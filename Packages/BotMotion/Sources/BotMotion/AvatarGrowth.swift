@@ -52,27 +52,20 @@ public struct AvatarGrowth: Equatable, Sendable {
         return top == energy ? "energetic" : "social"
     }
 
-    public init(record: String?, fallback: Int32, days: Int) {
-        self.init(seed: fallback)
-        ageDays = min(Self.limit, max(0, days))
-        guard let record else { return }
+    public init?(record: String, days: Int) {
         let fields = record.split(separator: ":", omittingEmptySubsequences: false)
-        let old = fields.count == 6 && fields.first == "1"
         let n = fields.compactMap { Int($0) }
-        guard old || (fields.count == 11 && fields.first == "2"),
+        guard fields.count == 11, fields.first == "2",
               n.count == fields.count, let seed = Int32(exactly: n[1]),
               (0...Self.limit).contains(n[2]), n[3...5].allSatisfy({ (0...1000).contains($0) }),
-              old || (n[6...9].allSatisfy { (0...n[2]).contains($0) }
-                && n[7...9].reduce(0, +) <= n[2] && (0...Self.limit).contains(n[10])) else { return }
-        let age = ageDays
+              n[6...9].allSatisfy({ (0...n[2]).contains($0) }),
+              n[7...9].reduce(0, +) <= n[2], (0...Self.limit).contains(n[10]) else { return nil }
         self.init(seed: seed)
-        ageDays = max(age, old ? 0 : n[10])
+        ageDays = min(Self.limit, max(days, n[10]))
         steps = n[2]
         recent = Array(n[3...5])
-        if !old {
-            tasks = n[6]
-            lifetime = Array(n[7...9])
-        }
+        tasks = n[6]
+        lifetime = Array(n[7...9])
     }
 
     public var record: String {
@@ -120,13 +113,6 @@ public enum AvatarKey {
         let prefix = "avatar2:\(agent.utf16.count):\(agent):"
         if !conversation.isEmpty, !conversation.hasPrefix("_pending_") { return prefix + "conv:" + conversation }
         return sid.isEmpty ? "" : prefix + "sid:" + sid
-    }
-
-    public static func legacyKey(_ key: String, tool: String) -> String? {
-        let prefix = Self.key(tool: tool, conversation: "*", sid: "").dropLast()
-        guard !prefix.isEmpty, key.hasPrefix(prefix) else { return nil }
-        let original = String(key.dropFirst(prefix.count))
-        return original.hasPrefix("avatar2:") ? nil : original
     }
 
     public static func seed(_ key: String) -> Int32 {
